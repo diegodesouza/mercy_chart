@@ -1,0 +1,77 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../../data/powersync/powersync_providers.dart';
+import '../../../../data/powersync/sync_indicator_state.dart';
+import '../../../core/state/auth_controller.dart';
+
+/// Top-right chart sync status indicator (MC-049).
+///
+/// - green check: connected and all changes uploaded;
+/// - yellow clock: signed in but offline/syncing or changes queued;
+/// - gray circle: not signed in (offline mode).
+///
+/// Tapping shows the tooltip: "All changes synced", "N changes pending", or
+/// "Offline mode".
+class SyncStatusIndicator extends ConsumerWidget {
+  const SyncStatusIndicator({super.key});
+
+  static const Color syncedColor = Color(0xFF2E7D32);
+  static const Color pendingColor = Color(0xFFF9A825);
+  static const Color offlineColor = Color(0xFF9E9E9E);
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final signedIn = ref.watch(
+      authControllerProvider.select((state) => state.isSignedIn),
+    );
+    final state = _resolveState(ref, signedIn);
+
+    final (IconData icon, Color color, double size) = switch (state.status) {
+      SyncIndicatorStatus.synced => (Icons.check_circle, syncedColor, 22),
+      SyncIndicatorStatus.pending => (Icons.access_time, pendingColor, 22),
+      SyncIndicatorStatus.offline => (Icons.circle, offlineColor, 14),
+    };
+
+    return Tooltip(
+      message: state.tooltip,
+      triggerMode: TooltipTriggerMode.tap,
+      child: Semantics(
+        button: true,
+        label: state.tooltip,
+        child: SizedBox(
+          width: 42,
+          height: 42,
+          child: Center(
+            child: Icon(
+              icon,
+              key: ValueKey('sync-status-${state.status.name}'),
+              size: size,
+              color: color,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  SyncIndicatorState _resolveState(WidgetRef ref, bool signedIn) {
+    // The stream provider emits from the PowerSync service when present.
+    // Without a service override (legacy-only launches/tests) it stays empty
+    // and the auth state fallback below applies.
+    final async = ref.watch(syncIndicatorStreamProvider);
+    final state =
+        async.value ??
+        (signedIn
+            ? const SyncIndicatorState.synced()
+            : const SyncIndicatorState.offline());
+    if (!signedIn) {
+      return const SyncIndicatorState.offline();
+    }
+    if (state.status == SyncIndicatorStatus.offline) {
+      // Signed-in offline launches still queue writes; they are never gray.
+      return SyncIndicatorState.pending(state.pendingChanges);
+    }
+    return state;
+  }
+}

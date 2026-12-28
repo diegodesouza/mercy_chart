@@ -1,0 +1,458 @@
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../data/services/storage_service.dart';
+import '../models/auth_session.dart';
+import '../models/family.dart';
+import '../models/user_account.dart';
+import 'jwt_service.dart';
+
+export '../models/auth_session.dart';
+export '../models/family.dart';
+export '../models/user_account.dart';
+export 'jwt_service.dart';
+
+/// Thrown when an authentication request cannot be completed.
+class AuthException implements Exception {
+  const AuthException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// Handles parent account registration, email/password and OAuth sign-in,
+/// family creation, JWT issuing, and first-auth upload of offline local data.
+class AuthService {
+  AuthService({
+    required StorageService storageService,
+    DateTime Function()? clock,
+    JwtService? jwtService,
+  }) : _storage = storageService,
+       _clock = clock ?? DateTime.now,
+       _jwtService = jwtService ?? const JwtService();
+
+  static const Uuid _uuid = Uuid();
+  static const int _minPasswordLength = 8;
+  static final RegExp _emailPattern = RegExp(r'^[^@\s]+@[^@\s]+$');
+  static final Random _random = Random.secure();
+
+  final StorageService _storage;
+  final DateTime Function() _clock;
+  final JwtService _jwtService;
+
+  JwtService get jwtService => _jwtService;
+
+  /// Creates a new parent account and a new [Family] owned by that account.
+  ///
+  /// Existing local offline data is uploaded to the cloud on success.
+  Future<AuthSession> signUp(String email, String password) async {
+    final normalizedEmail = _normalizeEmail(email);
+    _validateEmail(normalizedEmail);
+    _validatePassword(password);
+
+    final users = List<UserAccount>.from(_storage.loadAuthUsers());
+    final families = List<Family>.from(_storage.loadFamilies());
+    if (users.any((user) => user.email == normalizedEmail)) {
+      throw const AuthException(
+        'An account with this email already exists. Sign in instead.',
+      );
+    }
+
+    final now = _clock().toUtc();
+    final userId = _uuid.v4();
+    final familyId = _uuid.v4();
+    final salt = _generateSaltHex();
+    final user = UserAccount(
+      id: userId,
+      email: normalizedEmail,
+      provider: AuthProvider.email,
+      familyId: familyId,
+      createdAt: now,
+      passwordHash: _hashPassword(password, salt),
+    );
+    final family = Family(
+      id: familyId,
+      ownerUserId: userId,
+      name: _familyNameFor(normalizedEmail),
+      createdAt: now,
+    );
+
+    users.add(user);
+    families.add(family);
+    await _storage.saveAuthUsers(users);
+    await _storage.saveFamilies(families);
+    await _addOwnerMembership(user, family, now);
+    await _storage.markPlaceholderFamily(familyId);
+
+    return _createSession(
+      user: user,
+      family: family,
+      issuedAt: now,
+      isNewAccount: true,
+    );
+  }
+
+  /// Signs in an existing email/password parent account and returns a JWT
+  /// valid for 30 days.
+  Future<AuthSession> signIn(String email, String password) async {
+    final normalizedEmail = _normalizeEmail(email);
+    _validateEmail(normalizedEmail);
+    if (password.isEmpty) {
+      throw const AuthException('Enter your password.');
+    }
+
+    final users = _storage.loadAuthUsers();
+    UserAccount? user;
+    for (final candidate in users) {
+      if (candidate.email == normalizedEmail) {
+        user = candidate;
+        break;
+      }
+    }
+    if (user == null ||
+        user.provider != AuthProvider.email ||
+        !_verifyPassword(password, user.passwordHash)) {
+      throw const AuthException('Incorrect email or password.');
+    }
+
+    var family = _findFamilyFor(user);
+    if (family == null) {
+      // A member removed from a family keeps their account and local data;
+      // on next sign-in they get a fresh personal family workspace.
+      final now = _clock().toUtc();
+      final familyId = _uuid.v4();
+      family = Family(
+        id: familyId,
+        ownerUserId: user.id,
+        name: _familyNameFor(user.email),
+        createdAt: now,
+      );
+      final families = List<Family>.from(_storage.loadFamilies())..add(family);
+      await _storage.saveFamilies(families);
+      final users = _storage
+          .loadAuthUsers()
+          .map((candidate) {
+            return candidate.id == user!.id
+                ? candidate.copyWith(familyId: familyId)
+                : candidate;
+          })
+          .toList(growable: false);
+      await _storage.saveAuthUsers(users);
+      await _addOwnerMembership(user, family, now);
+      await _storage.markPlaceholderFamily(familyId);
+      user = user.copyWith(familyId: familyId);
+    }
+
+    return _createSession(
+      user: user,
+      family: family,
+      issuedAt: _clock().toUtc(),
+      isNewAccount: false,
+    );
+  }
+
+  /// Signs in with Google. On first login this creates the user record and a
+  /// new [Family] owned by that user.
+  Future<AuthSession> signInWithGoogle({String? email, String? idToken}) {
+    return signInWithOAuth(AuthProvider.google, email: email, idToken: idToken);
+  }
+
+  /// Signs in with Apple. On first login this creates the user record and a
+  /// new [Family] owned by that user.
+  Future<AuthSession> signInWithApple({String? email, String? idToken}) {
+    return signInWithOAuth(AuthProvider.apple, email: email, idToken: idToken);
+  }
+
+  /// Shared OAuth sign-in flow for supported providers.
+  Future<AuthSession> signInWithOAuth(
+    AuthProvider provider, {
+    String? email,
+    String? idToken,
+  }) async {
+    if (provider == AuthProvider.email) {
+      throw const AuthException('Use email and password to sign in.');
+    }
+    final resolvedEmail = _resolveOAuthEmail(provider, email, idToken);
+    _validateEmail(resolvedEmail);
+
+    final users = List<UserAccount>.from(_storage.loadAuthUsers());
+    final families = List<Family>.from(_storage.loadFamilies());
+    for (final candidate in users) {
+      if (candidate.email == resolvedEmail && candidate.provider == provider) {
+        final family = _findFamilyFor(candidate, families: families);
+        if (family != null) {
+          return _createSession(
+            user: candidate,
+            family: family,
+            issuedAt: _clock().toUtc(),
+            isNewAccount: false,
+          );
+        }
+      }
+    }
+
+    final now = _clock().toUtc();
+    final userId = _uuid.v4();
+    final familyId = _uuid.v4();
+    final user = UserAccount(
+      id: userId,
+      email: resolvedEmail,
+      provider: provider,
+      familyId: familyId,
+      createdAt: now,
+    );
+    final family = Family(
+      id: familyId,
+      ownerUserId: userId,
+      name: _familyNameFor(resolvedEmail),
+      createdAt: now,
+    );
+    users.add(user);
+    families.add(family);
+    await _storage.saveAuthUsers(users);
+    await _storage.saveFamilies(families);
+    await _addOwnerMembership(user, family, now);
+    await _storage.markPlaceholderFamily(familyId);
+
+    return _createSession(
+      user: user,
+      family: family,
+      issuedAt: now,
+      isNewAccount: true,
+    );
+  }
+
+  Future<void> _addOwnerMembership(
+    UserAccount user,
+    Family family,
+    DateTime joinedAt,
+  ) async {
+    final members = List<FamilyMember>.from(_storage.loadFamilyMembers());
+    final alreadyExists = members.any(
+      (member) => member.familyId == family.id && member.userId == user.id,
+    );
+    if (alreadyExists) {
+      return;
+    }
+    members.add(
+      FamilyMember(
+        familyId: family.id,
+        userId: user.id,
+        role: FamilyRole.owner,
+        joinedAt: joinedAt,
+      ),
+    );
+    await _storage.saveFamilyMembers(members);
+  }
+
+  /// Restores a persisted session when its JWT is still valid.
+  AuthSession? loadStoredSession() {
+    final token = _storage.loadAuthToken();
+    final userId = _storage.loadCurrentUserId();
+    if (token == null || userId == null) {
+      return null;
+    }
+    final payload = _jwtService.verifyToken(token, now: _clock());
+    if (payload == null || payload['sub'] != userId) {
+      return null;
+    }
+    UserAccount? user;
+    for (final candidate in _storage.loadAuthUsers()) {
+      if (candidate.id == userId) {
+        user = candidate;
+        break;
+      }
+    }
+    if (user == null) {
+      return null;
+    }
+    final family = _findFamilyFor(user);
+    if (family == null) {
+      return null;
+    }
+    final expiresAt =
+        _jwtService.expiresAtOf(token) ??
+        _clock().toUtc().add(JwtService.tokenLifetime);
+    return AuthSession(
+      user: user,
+      family: family,
+      token: token,
+      expiresAt: expiresAt,
+      isNewAccount: false,
+      uploadedLocalData: false,
+    );
+  }
+
+  /// Clears the persisted auth token on sign-out.
+  Future<void> clearSession() async {
+    await _storage.saveAuthToken(null);
+    await _storage.saveCurrentUserId(null);
+  }
+
+  /// Alias for [clearSession].
+  Future<void> signOut() => clearSession();
+
+  /// Currently stored JWT, if any.
+  String? loadToken() => _storage.loadAuthToken();
+
+  /// Currently signed-in session restored from storage, if still valid.
+  AuthSession? get currentSession => loadStoredSession();
+
+  /// Verifies a JWT with this service's clock and secret.
+  Map<String, dynamic>? verifyToken(String token) =>
+      _jwtService.verifyToken(token, now: _clock());
+
+  /// Alias for [signUp].
+  Future<AuthSession> register(String email, String password) =>
+      signUp(email, password);
+
+  /// Alias for [signIn].
+  Future<AuthSession> login(String email, String password) =>
+      signIn(email, password);
+
+  Future<AuthSession> _createSession({
+    required UserAccount user,
+    required Family family,
+    required DateTime issuedAt,
+    required bool isNewAccount,
+  }) async {
+    final token = _jwtService.issueToken(
+      userId: user.id,
+      email: user.email,
+      familyId: family.id,
+      issuedAt: issuedAt,
+    );
+    final expiresAt =
+        _jwtService.expiresAtOf(token) ??
+        issuedAt.add(JwtService.tokenLifetime);
+    await _storage.saveAuthToken(token);
+    await _storage.saveCurrentUserId(user.id);
+
+    final uploadedLocalData = await _uploadLocalDataOnAuth(family.id);
+
+    return AuthSession(
+      user: user,
+      family: family,
+      token: token,
+      expiresAt: expiresAt,
+      isNewAccount: isNewAccount,
+      uploadedLocalData: uploadedLocalData,
+    );
+  }
+
+  Future<bool> _uploadLocalDataOnAuth(String familyId) async {
+    final existing = _storage.loadCloudSnapshot(familyId);
+    if (existing != null) {
+      // Returning users and members should pull the authoritative family data
+      // rather than overwrite it with device-local state.
+      final payload = Map<String, dynamic>.from(existing);
+      if (payload.containsKey('profiles') ||
+          payload.containsKey('xMarkHistory')) {
+        await _storage.applyCloudSnapshotToLocal(payload);
+      }
+      return false;
+    }
+    final hasLocalData = _storage.hasLocalData();
+    await _storage.saveCloudSnapshot(familyId, _storage.exportLocalData());
+    return hasLocalData;
+  }
+
+  Family? _findFamilyFor(UserAccount user, {List<Family>? families}) {
+    final source = families ?? _storage.loadFamilies();
+    for (final family in source) {
+      if (family.id == user.familyId || family.ownerUserId == user.id) {
+        return family;
+      }
+    }
+    return null;
+  }
+
+  static String _normalizeEmail(String email) => email.trim().toLowerCase();
+
+  static void _validateEmail(String email) {
+    if (!_emailPattern.hasMatch(email)) {
+      throw const AuthException('Enter a valid email address.');
+    }
+  }
+
+  static void _validatePassword(String password) {
+    if (password.length < _minPasswordLength) {
+      throw const AuthException(
+        'Password must be at least $_minPasswordLength characters.',
+      );
+    }
+  }
+
+  static String _familyNameFor(String email) {
+    final localPart = email.split('@').first;
+    final display = localPart.isEmpty
+        ? 'My Family'
+        : '${localPart[0].toUpperCase()}${localPart.substring(1)}\'s Family';
+    return display;
+  }
+
+  static String _resolveOAuthEmail(
+    AuthProvider provider,
+    String? email,
+    String? idToken,
+  ) {
+    if (email != null && email.trim().isNotEmpty) {
+      return _normalizeEmail(email);
+    }
+    if (idToken != null && idToken.trim().isNotEmpty) {
+      final parts = idToken.split('.');
+      if (parts.length == 3) {
+        try {
+          final decoded = jsonDecode(
+            utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
+          );
+          if (decoded is Map<String, dynamic>) {
+            final tokenEmail = decoded['email'];
+            if (tokenEmail is String && tokenEmail.trim().isNotEmpty) {
+              return _normalizeEmail(tokenEmail);
+            }
+          }
+        } on Object {
+          // Fall through to provider default email.
+        }
+      }
+    }
+    return '${provider.name}.parent@mercychart.local';
+  }
+
+  static String _generateSaltHex() {
+    final bytes = List<int>.generate(16, (_) => _random.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
+
+  static String _hashPassword(String password, String salt) {
+    final digest = sha256.convert(utf8.encode('$salt:$password')).toString();
+    return '$salt:$digest';
+  }
+
+  static bool _verifyPassword(String password, String? storedHash) {
+    if (storedHash == null || storedHash.isEmpty) {
+      return false;
+    }
+    final separator = storedHash.indexOf(':');
+    if (separator <= 0) {
+      return false;
+    }
+    final salt = storedHash.substring(0, separator);
+    final expected = storedHash.substring(separator + 1);
+    final actual = _hashPassword(password, salt).substring(separator + 1);
+    if (actual.length != expected.length) {
+      return false;
+    }
+    var diff = 0;
+    for (var i = 0; i < actual.length; i++) {
+      diff |= actual.codeUnitAt(i) ^ expected.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+}

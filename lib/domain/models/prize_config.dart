@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:uuid/uuid.dart';
 
 /// Reward period for a configured prize.
 enum PrizePeriod {
@@ -106,7 +107,10 @@ class PrizeConfig {
     return PrizeConfig(
       id: (rawId != null && rawId.isNotEmpty)
           ? rawId
-          : '${period.name}_${name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '_')}',
+          : const Uuid().v5(
+              Namespace.url.value,
+              'mercychart:prize:${period.name}:$name',
+            ),
       name: name,
       emoji: json['emoji'] as String? ?? '🎁',
       category: PrizeCategory.fromName(json['category'] as String?),

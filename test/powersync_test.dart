@@ -4,7 +4,8 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mercy_chart/data/powersync/app_config.dart';
-import 'package:mercy_chart/data/powersync/backend_connector.dart';
+import 'package:mercy_chart/data/powersync/backend_write_executor.dart';
+import 'package:mercy_chart/data/powersync/mutation_uploader.dart';
 import 'package:mercy_chart/data/powersync/powersync_providers.dart';
 import 'package:mercy_chart/data/powersync/powersync_schema.dart';
 import 'package:mercy_chart/data/powersync/powersync_service.dart';
@@ -131,7 +132,6 @@ class _Harness {
 
 Future<_Harness> _openHarness({
   AppConfig config = const AppConfig(),
-  MercyChartBackendConnector? connector,
   SupabaseClient? supabaseClient,
 }) async {
   final directory = await Directory.systemTemp.createTemp('mercy_chart_ps_');
@@ -143,7 +143,6 @@ Future<_Harness> _openHarness({
   final service = PowerSyncService.forTesting(
     database: database,
     config: config,
-    connector: connector,
     supabaseClient: supabaseClient,
   );
   return _Harness(directory: directory, database: database, service: service);
@@ -277,11 +276,8 @@ Future<void> _addMember(
 /// before a test arranges the writes it wants to inspect.
 Future<_RecordingWriter> _clearCrudQueue(PowerSyncDatabase db) async {
   final writer = _RecordingWriter();
-  final connector = MercyChartBackendConnector(
-    endpoint: 'https://example.powersync.journeyapps.com',
-    writer: writer,
-  );
-  await connector.uploadQueuedChanges(db);
+  final uploader = SupabaseMutationUploader(writer);
+  await uploader.drainAllQueuedChanges(db);
   return writer;
 }
 
@@ -427,64 +423,47 @@ void main() {
       );
     });
 
-    test('connector returns credentials from provider and Supabase session null without auth', () async {
-      final credentials = PowerSyncCredentials(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        token: 'test-jwt',
-        userId: 'user-1',
-      );
-      final withProvider = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        writer: _RecordingWriter(),
-        credentialsProvider: () async => credentials,
-      );
-      final fetched = await withProvider.fetchCredentials();
-      expect(fetched?.endpoint, credentials.endpoint);
-      expect(fetched?.token, 'test-jwt');
-      expect(fetched?.userId, 'user-1');
+    test(
+      'uploadEntries maps PUT/PATCH/DELETE and normalizes SQLite booleans',
+      () async {
+        final writer = _RecordingWriter();
+        final uploader = SupabaseMutationUploader(writer);
 
-      final client = SupabaseClient('https://example.supabase.co', 'anon-key');
-      final withoutSession = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        supabase: client,
-        writer: _RecordingWriter(),
-      );
-      expect(await withoutSession.fetchCredentials(), isNull);
-    });
+        await uploader.uploadEntries([
+          CrudEntry(1, UpdateType.put, 'children', 'child-1', 1, {
+            'family_id': 'family-1',
+            'name': 'Maya',
+            'prize_claimed_this_cycle': 1,
+            'created_at': '2026-01-01T00:00:00.000Z',
+          }),
+          CrudEntry(2, UpdateType.patch, 'chart_state', 'state-1', 2, {
+            'x_count': 2,
+          }),
+          CrudEntry(3, UpdateType.delete, 'invites', 'invite-1', 3, null),
+          CrudEntry(4, UpdateType.put, 'prizes', 'prize-1', 4, {
+            'child_id': 'child-1',
+            'name': 'Treat',
+            'is_active': 0,
+          }),
+        ]);
 
-    test('uploadData maps PUT/PATCH/DELETE to PostgREST operations', () async {
-      final writer = _RecordingWriter();
-      final connector = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        writer: writer,
-      );
+        expect(writer.calls, hasLength(4));
+        expect(writer.calls[0].op, 'insert');
+        expect(writer.calls[0].table, 'children');
+        expect(writer.calls[0].values?['id'], 'child-1');
+        expect(writer.calls[0].values?['prize_claimed_this_cycle'], isTrue);
+        expect(writer.calls[1].op, 'update');
+        expect(writer.calls[1].table, 'chart_state');
+        expect(writer.calls[1].idColumn, 'id');
+        expect(writer.calls[1].id, 'state-1');
+        expect(writer.calls[2].op, 'delete');
+        expect(writer.calls[2].table, 'invites');
+        expect(writer.calls[2].id, 'invite-1');
+        expect(writer.calls[3].values?['is_active'], isFalse);
+      },
+    );
 
-      await connector.uploadEntries([
-        CrudEntry(1, UpdateType.put, 'children', 'child-1', 1, {
-          'family_id': 'family-1',
-          'name': 'Maya',
-          'created_at': '2026-01-01T00:00:00.000Z',
-        }),
-        CrudEntry(2, UpdateType.patch, 'chart_state', 'state-1', 2, {
-          'x_count': 2,
-        }),
-        CrudEntry(3, UpdateType.delete, 'invites', 'invite-1', 3, null),
-      ]);
-
-      expect(writer.calls, hasLength(3));
-      expect(writer.calls[0].op, 'insert');
-      expect(writer.calls[0].table, 'children');
-      expect(writer.calls[0].values?['id'], 'child-1');
-      expect(writer.calls[1].op, 'update');
-      expect(writer.calls[1].table, 'chart_state');
-      expect(writer.calls[1].idColumn, 'id');
-      expect(writer.calls[1].id, 'state-1');
-      expect(writer.calls[2].op, 'delete');
-      expect(writer.calls[2].table, 'invites');
-      expect(writer.calls[2].id, 'invite-1');
-    });
-
-    test('uploadQueuedChanges drains the PowerSync CRUD queue', () async {
+    test('drainAllQueuedChanges drains the PowerSync CRUD queue', () async {
       final harness = await _openHarness();
       addTearDown(harness.dispose);
       final db = harness.database;
@@ -501,11 +480,8 @@ void main() {
 
       expect(await harness.service.pendingUploadCount(), greaterThan(0));
       final writer = _RecordingWriter();
-      final connector = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        writer: writer,
-      );
-      await connector.uploadQueuedChanges(db);
+      final uploader = SupabaseMutationUploader(writer);
+      await uploader.drainAllQueuedChanges(db);
       expect(await harness.service.pendingUploadCount(), 0);
       final ops = writer.calls
           .map((call) => '${call.op}:${call.table}')
@@ -516,12 +492,9 @@ void main() {
 
     test('skips RLS denials and continues with remaining entries', () async {
       final writer = _RecordingWriter()..failWithRls.add('insert children');
-      final connector = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        writer: writer,
-      );
+      final uploader = SupabaseMutationUploader(writer);
 
-      await connector.uploadEntries([
+      await uploader.uploadEntries([
         CrudEntry(1, UpdateType.put, 'children', 'c1', 1, {'name': 'Maya'}),
         CrudEntry(2, UpdateType.put, 'prizes', 'p1', 2, {'name': 'Treat'}),
       ]);
@@ -529,7 +502,7 @@ void main() {
       expect(writer.calls, hasLength(1));
       expect(writer.calls.single.table, 'prizes');
       expect(
-        MercyChartBackendConnector.isRlsOrPermissionError(
+        SupabaseMutationUploader.isRlsOrPermissionError(
           const PostgrestException(message: 'permission denied', code: '42501'),
         ),
         isTrue,
@@ -539,12 +512,9 @@ void main() {
     test('rethrows network errors and non-RLS PostgREST failures', () async {
       final networkWriter = _RecordingWriter()
         ..throwNetwork.add('insert children');
-      final networkConnector = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        writer: networkWriter,
-      );
+      final networkUploader = SupabaseMutationUploader(networkWriter);
       await expectLater(
-        networkConnector.uploadEntries([
+        networkUploader.uploadEntries([
           CrudEntry(1, UpdateType.put, 'children', 'c1', 1, {'name': 'Maya'}),
         ]),
         throwsA(isA<SocketException>()),
@@ -552,12 +522,9 @@ void main() {
 
       final otherWriter = _RecordingWriter()
         ..throwOtherPostgrest.add('insert children');
-      final otherConnector = MercyChartBackendConnector(
-        endpoint: 'https://example.powersync.journeyapps.com',
-        writer: otherWriter,
-      );
+      final otherUploader = SupabaseMutationUploader(otherWriter);
       await expectLater(
-        otherConnector.uploadEntries([
+        otherUploader.uploadEntries([
           CrudEntry(1, UpdateType.put, 'children', 'c1', 1, {'name': 'Maya'}),
         ]),
         throwsA(isA<PostgrestException>()),
@@ -1438,14 +1405,14 @@ void main() {
 
       const partial = AppConfig(
         supabaseUrl: 'https://example.supabase.co',
-        supabaseAnonKey: 'key',
+        supabasePublishableKey: 'key',
       );
       expect(partial.hasSupabase, isTrue);
       expect(partial.isCloudEnabled, isFalse);
 
       const configured = AppConfig(
         supabaseUrl: 'https://example.supabase.co',
-        supabaseAnonKey: 'key',
+        supabasePublishableKey: 'key',
         powersyncUrl: 'https://example.powersync.journeyapps.com',
       );
       expect(configured.isCloudEnabled, isTrue);

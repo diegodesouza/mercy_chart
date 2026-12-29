@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../data/powersync/powersync_providers.dart';
+import '../../../data/powersync/supabase_auth_gateway.dart';
 import '../../../domain/services/auth_service.dart';
 import 'chart_controller.dart';
 
@@ -52,9 +53,11 @@ class AuthState {
 }
 
 final authServiceProvider = Provider<AuthService>((ref) {
+  final client = ref.watch(powerSyncServiceProvider)?.supabaseClient;
   return AuthService(
     storageService: ref.watch(storageServiceProvider),
     clock: ref.watch(clockProvider),
+    remoteAuth: client != null ? SupabaseAuthGateway(client) : null,
   );
 });
 

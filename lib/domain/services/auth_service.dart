@@ -25,6 +25,44 @@ class AuthException implements Exception {
   String toString() => message;
 }
 
+/// Authenticated session returned by a remote auth provider (Supabase Auth).
+class RemoteAuthSession {
+  const RemoteAuthSession({
+    required this.userId,
+    required this.email,
+    required this.accessToken,
+    required this.expiresAt,
+  });
+
+  final String userId;
+  final String email;
+  final String accessToken;
+  final DateTime expiresAt;
+}
+
+/// Abstract remote authentication boundary so [AuthService] can delegate to
+/// Supabase Auth in cloud builds while staying testable and offline-capable.
+abstract interface class RemoteAuthGateway {
+  RemoteAuthSession? get currentSession;
+
+  Future<RemoteAuthSession> signUp({
+    required String email,
+    required String password,
+  });
+
+  Future<RemoteAuthSession> signInWithPassword({
+    required String email,
+    required String password,
+  });
+
+  Future<RemoteAuthSession> signInWithIdToken({
+    required AuthProvider provider,
+    required String idToken,
+  });
+
+  Future<void> signOut();
+}
+
 /// Handles parent account registration, email/password and OAuth sign-in,
 /// family creation, JWT issuing, and first-auth upload of offline local data.
 class AuthService {
@@ -32,9 +70,12 @@ class AuthService {
     required StorageService storageService,
     DateTime Function()? clock,
     JwtService? jwtService,
+    RemoteAuthGateway? remoteAuth,
   }) : _storage = storageService,
        _clock = clock ?? DateTime.now,
-       _jwtService = jwtService ?? const JwtService();
+       _jwtService = jwtService ?? const JwtService(),
+       // ignore: prefer_initializing_formals
+       _remoteAuth = remoteAuth;
 
   static const Uuid _uuid = Uuid();
   static const int _minPasswordLength = 8;
@@ -44,8 +85,10 @@ class AuthService {
   final StorageService _storage;
   final DateTime Function() _clock;
   final JwtService _jwtService;
+  final RemoteAuthGateway? _remoteAuth;
 
   JwtService get jwtService => _jwtService;
+  bool get isRemoteAuthEnabled => _remoteAuth != null;
 
   /// Creates a new parent account and a new [Family] owned by that account.
   ///
@@ -54,6 +97,19 @@ class AuthService {
     final normalizedEmail = _normalizeEmail(email);
     _validateEmail(normalizedEmail);
     _validatePassword(password);
+
+    final remote = _remoteAuth;
+    if (remote != null) {
+      final remoteSession = await remote.signUp(
+        email: normalizedEmail,
+        password: password,
+      );
+      return _createSessionFromRemote(
+        remoteSession,
+        provider: AuthProvider.email,
+        isNewAccount: true,
+      );
+    }
 
     final users = List<UserAccount>.from(_storage.loadAuthUsers());
     final families = List<Family>.from(_storage.loadFamilies());
@@ -104,6 +160,19 @@ class AuthService {
     _validateEmail(normalizedEmail);
     if (password.isEmpty) {
       throw const AuthException('Enter your password.');
+    }
+
+    final remote = _remoteAuth;
+    if (remote != null) {
+      final remoteSession = await remote.signInWithPassword(
+        email: normalizedEmail,
+        password: password,
+      );
+      return _createSessionFromRemote(
+        remoteSession,
+        provider: AuthProvider.email,
+        isNewAccount: false,
+      );
     }
 
     final users = _storage.loadAuthUsers();
@@ -177,6 +246,25 @@ class AuthService {
     if (provider == AuthProvider.email) {
       throw const AuthException('Use email and password to sign in.');
     }
+
+    final remote = _remoteAuth;
+    if (remote != null) {
+      if (idToken == null || idToken.trim().isEmpty) {
+        throw const AuthException(
+          'OAuth sign-in requires a provider ID token in cloud mode.',
+        );
+      }
+      final remoteSession = await remote.signInWithIdToken(
+        provider: provider,
+        idToken: idToken,
+      );
+      return _createSessionFromRemote(
+        remoteSession,
+        provider: provider,
+        isNewAccount: false,
+      );
+    }
+
     final resolvedEmail = _resolveOAuthEmail(provider, email, idToken);
     _validateEmail(resolvedEmail);
 
@@ -252,6 +340,30 @@ class AuthService {
 
   /// Restores a persisted session when its JWT is still valid.
   AuthSession? loadStoredSession() {
+    final remote = _remoteAuth;
+    if (remote != null) {
+      final remoteSession = remote.currentSession;
+      if (remoteSession == null) {
+        return null;
+      }
+      final user = _findUserById(remoteSession.userId);
+      if (user == null) {
+        return null;
+      }
+      final family = _findFamilyFor(user);
+      if (family == null) {
+        return null;
+      }
+      return AuthSession(
+        user: user,
+        family: family,
+        token: remoteSession.accessToken,
+        expiresAt: remoteSession.expiresAt,
+        isNewAccount: false,
+        uploadedLocalData: false,
+      );
+    }
+
     final token = _storage.loadAuthToken();
     final userId = _storage.loadCurrentUserId();
     if (token == null || userId == null) {
@@ -261,13 +373,7 @@ class AuthService {
     if (payload == null || payload['sub'] != userId) {
       return null;
     }
-    UserAccount? user;
-    for (final candidate in _storage.loadAuthUsers()) {
-      if (candidate.id == userId) {
-        user = candidate;
-        break;
-      }
-    }
+    final user = _findUserById(userId);
     if (user == null) {
       return null;
     }
@@ -290,6 +396,7 @@ class AuthService {
 
   /// Clears the persisted auth token on sign-out.
   Future<void> clearSession() async {
+    await _remoteAuth?.signOut();
     await _storage.saveAuthToken(null);
     await _storage.saveCurrentUserId(null);
   }
@@ -360,6 +467,80 @@ class AuthService {
     final hasLocalData = _storage.hasLocalData();
     await _storage.saveCloudSnapshot(familyId, _storage.exportLocalData());
     return hasLocalData;
+  }
+
+  Future<AuthSession> _createSessionFromRemote(
+    RemoteAuthSession remoteSession, {
+    required AuthProvider provider,
+    required bool isNewAccount,
+  }) async {
+    final now = _clock().toUtc();
+    final email = _normalizeEmail(remoteSession.email);
+    final users = List<UserAccount>.from(_storage.loadAuthUsers());
+    final families = List<Family>.from(_storage.loadFamilies());
+
+    UserAccount? user;
+    for (var i = 0; i < users.length; i++) {
+      if (users[i].id == remoteSession.userId) {
+        user = users[i];
+        break;
+      }
+    }
+
+    Family? family = user != null
+        ? _findFamilyFor(user, families: families)
+        : null;
+    var createdAccount = isNewAccount;
+    if (user == null || family == null) {
+      createdAccount = true;
+      final familyId = family?.id ?? _uuid.v4();
+      family ??= Family(
+        id: familyId,
+        ownerUserId: remoteSession.userId,
+        name: _familyNameFor(email),
+        createdAt: now,
+      );
+      if (!families.any((existing) => existing.id == family!.id)) {
+        families.add(family);
+        await _storage.saveFamilies(families);
+      }
+      user = UserAccount(
+        id: remoteSession.userId,
+        email: email,
+        provider: provider,
+        familyId: family.id,
+        createdAt: now,
+      );
+      // Persist owner membership BEFORE auth users so PowerSync mirrors
+      // families -> family_members ahead of migrating offline children rows.
+      await _addOwnerMembership(user, family, now);
+      users.removeWhere((existing) => existing.id == remoteSession.userId);
+      users.add(user);
+      await _storage.saveAuthUsers(users);
+      await _storage.markPlaceholderFamily(family.id);
+    }
+
+    await _storage.saveAuthToken(remoteSession.accessToken);
+    await _storage.saveCurrentUserId(user.id);
+    final uploadedLocalData = await _uploadLocalDataOnAuth(family.id);
+
+    return AuthSession(
+      user: user,
+      family: family,
+      token: remoteSession.accessToken,
+      expiresAt: remoteSession.expiresAt,
+      isNewAccount: createdAccount,
+      uploadedLocalData: uploadedLocalData,
+    );
+  }
+
+  UserAccount? _findUserById(String userId) {
+    for (final candidate in _storage.loadAuthUsers()) {
+      if (candidate.id == userId) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   Family? _findFamilyFor(UserAccount user, {List<Family>? families}) {

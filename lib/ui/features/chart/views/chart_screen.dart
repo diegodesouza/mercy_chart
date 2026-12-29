@@ -207,7 +207,7 @@ class ChartScreen extends ConsumerWidget {
           avatarColorValue: 0xFF2D7D6F,
           prizes: const [
             PrizeConfig(
-              id: 'sample_daily',
+              id: '00000000-0000-4000-8000-000000000201',
               name: 'Ice cream treat',
               emoji: '🍦',
               category: PrizeCategory.treat,
@@ -216,7 +216,7 @@ class ChartScreen extends ConsumerWidget {
               isActive: true,
             ),
             PrizeConfig(
-              id: 'sample_weekly',
+              id: '00000000-0000-4000-8000-000000000202',
               name: 'Family movie night',
               emoji: '🎬',
               category: PrizeCategory.outing,

@@ -7,7 +7,8 @@
 # One auto-subscribed stream replicates exactly the rows belonging to the
 # signed-in user's family. Every device receives only its own family's data.
 
-edition: 3
+config:
+  edition: 3
 
 streams:
   family_data:

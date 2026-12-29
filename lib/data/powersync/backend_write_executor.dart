@@ -44,4 +44,4 @@ class SupabaseWriteExecutor implements BackendWriteExecutor {
   Future<void> delete(String table, String id, {String idColumn = 'id'}) async {
     await _client.from(table).delete().eq(idColumn, id);
   }
-}   
+}

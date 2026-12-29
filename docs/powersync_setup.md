@@ -21,8 +21,9 @@ of them, and adds membership-scoped policies plus `accept_family_invite(text)`.
 
 1. Create a PowerSync Cloud instance (free tier: 2 GB/month, 50 clients).
 2. Run `supabase/powersync_role.sql` in Supabase after replacing the password.
-   It creates `powersync_role` with `REPLICATION BYPASSRLS` and `SELECT` on all
-   `public` tables.
+   It creates `powersync_role` with `REPLICATION BYPASSRLS`, grants `SELECT` on
+   all `public` tables, and creates the `powersync` logical replication
+   publication for the seven synced tables.
 3. Add a Supabase database connection in PowerSync using
    `postgresql://powersync_role:<password>@db.<project-ref>.supabase.co:5432/postgres`.
 4. Under **Client Auth**, enable **Use Supabase Auth** (JWT verified against
@@ -37,9 +38,15 @@ of them, and adds membership-scoped policies plus `accept_family_invite(text)`.
 Pass the public client settings at build/run time:
 
 ```bash
+flutter run --dart-define-from-file=.env
+```
+
+Or pass the values explicitly:
+
+```bash
 flutter run \
   --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
-  --dart-define=SUPABASE_ANON_KEY=<anon-key> \
+  --dart-define=SUPABASE_PUBLISHABLE_KEY=<publishable-key> \
   --dart-define=POWERSYNC_URL=https://<instance>.powersync.journeyapps.com
 ```
 
@@ -53,10 +60,13 @@ What is wired in code:
 - `lib/data/powersync/powersync_service.dart` — singleton `PowerSyncDatabase`
   (through `powerSyncServiceProvider`), query subscriptions, write path,
   invite operations, migration, and sync indicator stream.
-- `lib/data/powersync/backend_connector.dart` — `MercyChartBackendConnector`
-  with `fetchCredentials()` (Supabase access token) and `uploadData()` that
-  applies insert/update/delete through PostgREST. RLS/permission errors are
-  logged and skipped; network errors are rethrown so PowerSync retries.
+- `lib/data/powersync/supabase_authenticator.dart` — `SupabaseAuthenticator`
+  implementing PowerSync v2 `Authenticator` using the Supabase access token.
+- `lib/data/powersync/mutation_uploader.dart` — `SupabaseMutationUploader`
+  implementing PowerSync v2 `MutationUploader`, converting SQLite integer
+  booleans to Postgres booleans and applying writes through
+  `backend_write_executor.dart`. RLS/permission errors are skipped; network and
+  other errors are rethrown so PowerSync retries.
 - `AuthController` calls `onSignedIn()` → `db.connect(...)` and
   `onSignedOut()` → `db.disconnect()`.
 

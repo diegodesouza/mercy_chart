@@ -15,7 +15,9 @@ class AppConfig {
   factory AppConfig.fromEnvironment() {
     return const AppConfig(
       supabaseUrl: String.fromEnvironment('SUPABASE_URL'),
-      supabasePublishableKey: String.fromEnvironment('SUPABASE_PUBLISHABLE_KEY'),
+      supabasePublishableKey: String.fromEnvironment(
+        'SUPABASE_PUBLISHABLE_KEY',
+      ),
       powersyncUrl: String.fromEnvironment('POWERSYNC_URL'),
     );
   }
@@ -39,7 +41,8 @@ class AppConfig {
   }) {
     return AppConfig(
       supabaseUrl: supabaseUrl ?? this.supabaseUrl,
-      supabasePublishableKey: supabasePublishableKey ?? this.supabasePublishableKey,
+      supabasePublishableKey:
+          supabasePublishableKey ?? this.supabasePublishableKey,
       powersyncUrl: powersyncUrl ?? this.powersyncUrl,
     );
   }

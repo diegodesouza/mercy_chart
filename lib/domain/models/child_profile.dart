@@ -30,7 +30,7 @@ class ChildProfile {
   static const int maxXs = 3;
 
   static const PrizeConfig defaultPrize = PrizeConfig(
-    id: 'default_daily_prize',
+    id: '00000000-0000-4000-8000-000000000010',
     name: 'Special Prize',
     emoji: '🎁',
     category: PrizeCategory.other,

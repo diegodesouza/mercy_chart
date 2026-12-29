@@ -27,3 +27,19 @@ alter default privileges in schema public
 
 alter default privileges in schema public
   grant select on sequences to powersync_role;
+
+-- Logical replication publication required by PowerSync to stream WAL changes.
+do $$
+begin
+  if not exists (select 1 from pg_publication where pubname = 'powersync') then
+    create publication powersync for table
+      public.families,
+      public.family_members,
+      public.children,
+      public.prizes,
+      public.x_marks,
+      public.chart_state,
+      public.invites;
+  end if;
+end
+$$;

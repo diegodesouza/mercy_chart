@@ -19,11 +19,26 @@ Future<void> main() async {
   // Initialize the singleton PowerSync database (documents directory) and
   // migrate legacy SharedPreferences data once. When cloud configuration is
   // absent the database still opens and all reads/writes remain local.
+  final appConfig = AppConfig.fromEnvironment();
+  developer.log(
+    'Startup config: $appConfig '
+    '(supabaseUrl: ${appConfig.supabaseUrl.isEmpty ? "MISSING" : appConfig.supabaseUrl}, '
+    'powersyncUrl: ${appConfig.powersyncUrl.isEmpty ? "MISSING" : appConfig.powersyncUrl})',
+    name: 'MercyChart.PowerSync',
+  );
+
   PowerSyncService? powerSyncService;
   try {
     powerSyncService = await PowerSyncService.open(
-      config: AppConfig.fromEnvironment(),
+      config: appConfig,
       legacyStorage: storageService,
+    );
+    developer.log(
+      'PowerSync initialized '
+      '(cloudConfigured: ${powerSyncService.isCloudConfigured}, '
+      'hasSupabaseClient: ${powerSyncService.supabaseClient != null}, '
+      'hasSession: ${powerSyncService.supabaseClient?.auth.currentSession != null})',
+      name: 'MercyChart.PowerSync',
     );
   } on Object catch (error, stackTrace) {
     developer.log(

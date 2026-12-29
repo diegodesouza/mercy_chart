@@ -23,14 +23,17 @@ import '../../domain/services/family_service.dart'
     show FamilyException, FamilyService;
 import '../services/storage_service.dart';
 import 'app_config.dart';
+import 'backend_write_executor.dart';
 import 'mutation_uploader.dart';
 import 'powersync_schema.dart';
 import 'supabase_authenticator.dart';
 import 'sync_indicator_state.dart';
-import 'backend_write_executor.dart';   
 
 /// Family ID used for data created before a parent has signed in.
-const String localOfflineFamilyId = 'local-offline-family';
+///
+/// Uses a deterministic UUID so rows remain compatible with Postgres `uuid`
+/// columns once synced.
+const String localOfflineFamilyId = '00000000-0000-4000-8000-000000000001';
 
 /// Owns the single PowerSync-managed SQLite database for the app lifetime.
 ///
@@ -52,10 +55,31 @@ class PowerSyncService {
     });
     _statusSubscription = database.statusStream.listen((status) {
       _lastSyncStatus = status;
+      developer.log(
+        'SyncStatus: connected=${status.connected}, '
+        'connecting=${status.connecting}, '
+        'downloading=${status.downloading}, '
+        'uploading=${status.uploading}, '
+        'lastSyncedAt=${status.lastSyncedAt}, '
+        'error=${status.anyError}',
+        name: 'MercyChart.PowerSync',
+      );
       _emitSyncIndicator();
     });
-    _authSubscription = supabaseClient?.auth.onAuthStateChange.listen((event) {
-      if (event.event == AuthChangeEvent.tokenRefreshed) {
+    _authSubscription = supabaseClient?.auth.onAuthStateChange.listen((
+      data,
+    ) async {
+      final event = data.event;
+      if (event == AuthChangeEvent.signedIn) {
+        final userId = data.session?.user.id;
+        if (userId != null) {
+          _signedIn = true;
+          _currentUserId = userId;
+          await _connect();
+        }
+      } else if (event == AuthChangeEvent.signedOut) {
+        await onSignedOut();
+      } else if (event == AuthChangeEvent.tokenRefreshed) {
         _authenticator?.clearCachedToken();
       }
     });
@@ -127,7 +151,9 @@ class PowerSyncService {
 
     final path =
         databasePath ??
-        '${(await getApplicationDocumentsDirectory()).path}/mercy_chart_powersync.sqlite';
+        (kIsWeb
+            ? 'mercy_chart_powersync.sqlite'
+            : '${(await getApplicationDocumentsDirectory()).path}/mercy_chart_powersync.sqlite');
 
     final database = PowerSyncDatabase(schema: mercyChartSchema, path: path);
     await database.initialize();
@@ -144,6 +170,13 @@ class PowerSyncService {
       await service._bootstrapFromLegacy(legacyStorage);
       legacyStorage.setChangeListener(service._handleLegacyStorageChanged);
       await service.applyPowerSyncDataToLegacy(legacyStorage);
+    }
+
+    final initialSession = client?.auth.currentSession;
+    if (service.isCloudConfigured && initialSession != null) {
+      service._signedIn = true;
+      service._currentUserId = initialSession.user.id;
+      unawaited(service._connect());
     }
 
     return service;
@@ -199,8 +232,27 @@ class PowerSyncService {
       return _emitSyncIndicator();
     }
 
+    await _connect();
+  }
+
+  Future<void> _connect() async {
+    if (!isCloudConfigured) {
+      developer.log(
+        'Skipping PowerSync connect: cloud config missing ($config). '
+        'Run with --dart-define-from-file=.env.',
+        name: 'MercyChart.PowerSync',
+      );
+      return _emitSyncIndicator();
+    }
+
     final client = _supabase;
     if (client == null || client.auth.currentSession == null) {
+      developer.log(
+        'Skipping PowerSync connect: '
+        'supabaseClient=${client != null}, '
+        'hasSession=${client?.auth.currentSession != null}',
+        name: 'MercyChart.PowerSync',
+      );
       return _emitSyncIndicator();
     }
 
@@ -209,15 +261,19 @@ class PowerSyncService {
     try {
       final authenticator = SupabaseAuthenticator();
       _authenticator = authenticator;
-      final uploader = SupabaseMutationUploader(
-        SupabaseWriteExecutor(client),
-      );
+      final uploader = SupabaseMutationUploader(SupabaseWriteExecutor(client));
 
-      await database.connect(connector: ConnectRequest(
-        endpoint: config.powersyncUrl,
-        authenticator: authenticator,
-        uploader: uploader,
-      ));
+      developer.log(
+        'Connecting to PowerSync endpoint ${config.powersyncUrl}...',
+        name: 'MercyChart.PowerSync',
+      );
+      await database.connect(
+        connector: ConnectRequest(
+          endpoint: config.powersyncUrl,
+          authenticator: authenticator,
+          uploader: uploader,
+        ),
+      );
     } on Object catch (error) {
       developer.log(
         'PowerSync connect failed; staying offline: $error',
@@ -227,7 +283,7 @@ class PowerSyncService {
       _connecting = false;
       await _refreshSyncIndicator();
     }
-  }   
+  }
 
   /// Disconnects PowerSync when the parent signs out. Local data remains.
   Future<void> onSignedOut() async {
@@ -977,7 +1033,9 @@ class PowerSyncService {
       if (decoded is List) {
         return decoded.whereType<String>().toSet();
       }
-    } on FormatException {}
+    } on FormatException {
+      // Ignore malformed stored preference value and fall back to empty set.
+    }
     return const {};
   }
 
@@ -1409,10 +1467,9 @@ class PowerSyncService {
         if (existing.isEmpty) {
           await _insertRow(tx, 'invites', values);
         } else {
-          final row = await tx.getAll(
-            'SELECT * FROM invites WHERE id = ?',
-            [id],
-          );
+          final row = await tx.getAll('SELECT * FROM invites WHERE id = ?', [
+            id,
+          ]);
           await _updateRowIfChanged(
             tx,
             table: 'invites',
@@ -1633,29 +1690,28 @@ class PowerSyncService {
         )
         .toList(growable: false);
     final invites = inviteRows
-        .map(
-          (row) {
-            final createdAt =
-                DateTime.tryParse(row['created_at'] as String? ?? '')?.toUtc() ??
-                DateTime.now().toUtc();
-            return FamilyInvite(
-              code: row['code'] as String? ?? '',
-              familyId: row['family_id'] as String? ?? '',
-              createdByUserId: row['created_by'] as String? ?? '',
-              createdAt: createdAt,
-              expiresAt:
-                  DateTime.tryParse(row['expires_at'] as String? ?? '')?.toUtc() ??
-                  createdAt.add(FamilyInvite.validity),
-              usedAt: DateTime.tryParse(row['used_at'] as String? ?? '')?.toUtc(),
-              usedByUserId: row['used_by'] as String?,
-              cancelledAt:
-                  DateTime.tryParse(row['cancelled_at'] as String? ?? '')?.toUtc(),
-              invalidatedAt: DateTime.tryParse(
-                row['invalidated_at'] as String? ?? '',
-              )?.toUtc(),
-            );
-          },
-        )
+        .map((row) {
+          final createdAt =
+              DateTime.tryParse(row['created_at'] as String? ?? '')?.toUtc() ??
+              DateTime.now().toUtc();
+          return FamilyInvite(
+            code: row['code'] as String? ?? '',
+            familyId: row['family_id'] as String? ?? '',
+            createdByUserId: row['created_by'] as String? ?? '',
+            createdAt: createdAt,
+            expiresAt:
+                DateTime.tryParse(row['expires_at'] as String? ?? '')
+                    ?.toUtc() ??
+                createdAt.add(FamilyInvite.validity),
+            usedAt: DateTime.tryParse(row['used_at'] as String? ?? '')?.toUtc(),
+            usedByUserId: row['used_by'] as String?,
+            cancelledAt: DateTime.tryParse(row['cancelled_at'] as String? ?? '')
+                ?.toUtc(),
+            invalidatedAt: DateTime.tryParse(
+              row['invalidated_at'] as String? ?? '',
+            )?.toUtc(),
+          );
+        })
         .where((invite) => invite.code.isNotEmpty)
         .toList(growable: false);
 
@@ -1760,7 +1816,8 @@ class PowerSyncService {
           .toList(growable: false);
 
       final resetMode =
-          state?['reset_mode'] as String? ?? child['reset_frequency'] as String?;
+          state?['reset_mode'] as String? ??
+          child['reset_frequency'] as String?;
       final xCount =
           ((state?['x_count'] as num?)?.toInt() ?? currentMarks.length).clamp(
             0,
@@ -1947,8 +2004,10 @@ class PowerSyncService {
   String _markKey(String childId, DateTime timestamp) =>
       '$childId|${timestamp.toUtc().toIso8601String()}';
 
-  String _markId(String childId, DateTime timestamp) =>
-      'legacy_${childId}_${timestamp.toUtc().microsecondsSinceEpoch}';
+  String _markId(String childId, DateTime timestamp) => _uuid.v5(
+    Namespace.url.value,
+    'mercychart:xmark:$childId:${timestamp.toUtc().microsecondsSinceEpoch}',
+  );
 
   static String _colorToThemeColor(int colorValue) =>
       '#${colorValue.toRadixString(16).padLeft(8, '0').toUpperCase()}';
@@ -1972,4 +2031,4 @@ class _PowerSyncChartData {
   final List<ChildProfile> profiles;
   final List<XMark> history;
   final String? activeChildId;
-}   
+}

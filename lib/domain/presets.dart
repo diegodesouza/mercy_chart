@@ -36,7 +36,7 @@ abstract final class MercyPresets {
 
   static const List<PrizeConfig> quickPrizeIdeas = [
     PrizeConfig(
-      id: 'preset_ice_cream',
+      id: '00000000-0000-4000-8000-000000000101',
       name: 'Ice cream treat',
       emoji: '🍦',
       category: PrizeCategory.treat,
@@ -44,7 +44,7 @@ abstract final class MercyPresets {
       period: PrizePeriod.daily,
     ),
     PrizeConfig(
-      id: 'preset_story_time',
+      id: '00000000-0000-4000-8000-000000000102',
       name: 'Extra story time',
       emoji: '📚',
       category: PrizeCategory.activity,
@@ -52,7 +52,7 @@ abstract final class MercyPresets {
       period: PrizePeriod.daily,
     ),
     PrizeConfig(
-      id: 'preset_movie_night',
+      id: '00000000-0000-4000-8000-000000000103',
       name: 'Family movie night',
       emoji: '🎬',
       category: PrizeCategory.outing,
@@ -60,7 +60,7 @@ abstract final class MercyPresets {
       period: PrizePeriod.weekly,
     ),
     PrizeConfig(
-      id: 'preset_park_adventure',
+      id: '00000000-0000-4000-8000-000000000104',
       name: 'Park adventure',
       emoji: '🛝',
       category: PrizeCategory.outing,
@@ -68,7 +68,7 @@ abstract final class MercyPresets {
       period: PrizePeriod.weekly,
     ),
     PrizeConfig(
-      id: 'preset_game_time',
+      id: '00000000-0000-4000-8000-000000000105',
       name: '30 min game time',
       emoji: '🎮',
       category: PrizeCategory.screenTime,

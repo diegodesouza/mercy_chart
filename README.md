@@ -90,38 +90,6 @@ This Flutter application is designed to work across multiple platforms:
 
 ---
 
-## ✨ Features (MVP & Future) - SKIP
-
-### MVP Features (Phase 1) ✅
-- [ ] Basic Mercy Chart interface with 3 boxes
-- [ ] Prize display system
-- [ ] X mark tracking and counting
-- [ ] Reset functionality (daily/weekly)
-- [ ] Child profile management
-- [ ] Offline-first architecture
-- [ ] Cross-platform compatibility
-
-### Phase 2 Features 🚧
-- [ ] Multiple prize configurations per child
-- [ ] Customizable X mark styles/colors
-- [ ] Parental controls and PIN protection
-- [ ] Behavioral notes/comments per incident
-- [ ] Progress history and analytics
-- [ ] Family account sharing
-- [ ] Notifications/reminders
-
-### Phase 3 Features 🎯
-- [ ] Integration with smart home devices
-- [ ] Voice assistant compatibility (Alexa, Google Assistant)
-- [ ] Calendar synchronization
-- [ ] Reward marketplace/catalog
-- [ ] Advanced analytics for behavioral patterns
-- [ ] Multi-child family management
-- [ ] Cloud backup and sync
-
----
----
-
 ## 🏗️ Technical Architecture
 
 ### Stack Overview

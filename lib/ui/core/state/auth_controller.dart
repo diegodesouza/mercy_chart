@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:developer' as developer;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -95,10 +96,21 @@ class AuthController extends Notifier<AuthState> {
     }
     try {
       if (repairOwnerMembership) {
-        final restoredSession = await _service.ensureOwnerMembership(session);
-        if (restoredSession.family.id != session.family.id) {
-          session = restoredSession;
-          state = _fromSession(session);
+        try {
+          final restoredSession = await _service.ensureOwnerMembership(session);
+          if (restoredSession.family.id != session.family.id) {
+            session = restoredSession;
+            state = _fromSession(session);
+          }
+        } on Object catch (error, stackTrace) {
+          // Offline startup must still connect PowerSync with the stored
+          // session instead of skipping sync altogether.
+          developer.log(
+            'Could not repair owner membership from Supabase; continuing.',
+            name: 'MercyChart.Auth',
+            error: error,
+            stackTrace: stackTrace,
+          );
         }
       }
       await powerSync.onSignedIn(
@@ -110,8 +122,15 @@ class AuthController extends Notifier<AuthState> {
         email: session.user.email,
         accessToken: session.token,
       );
-    } on Object {
-      // Cloud connect failures must never block local/offline auth.
+    } on Object catch (error, stackTrace) {
+      // Cloud connect failures must never block local/offline auth. The sync
+      // service surfaces the failure and retries in the background.
+      developer.log(
+        'PowerSync sign-in activation failed.',
+        name: 'MercyChart.Auth',
+        error: error,
+        stackTrace: stackTrace,
+      );
     }
   }
 

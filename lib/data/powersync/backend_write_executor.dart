@@ -10,6 +10,7 @@ abstract interface class BackendWriteExecutor {
     String table,
     Map<String, dynamic> values, {
     String? onConflict,
+    bool ignoreDuplicates = false,
   });
 
   Future<void> update(
@@ -29,13 +30,37 @@ class SupabaseWriteExecutor implements BackendWriteExecutor {
 
   final SupabaseClient _client;
 
+  // Writes intentionally omit `.select()` (PostgREST
+  // `return=representation`). The uploader only needs an acknowledgement, and
+  // requesting the written row back makes RLS evaluate the SELECT policy on
+  // `INSERT/UPDATE ... RETURNING`; membership bootstrap must succeed before a
+  // `family_members` row exists for `is_family_member()` to see.
   @override
   Future<void> insert(
     String table,
     Map<String, dynamic> values, {
     String? onConflict,
+    bool ignoreDuplicates = false,
   }) async {
-    await _client.from(table).upsert(values, onConflict: onConflict).select();
+    if (table == 'family_members' && ignoreDuplicates) {
+      // Plain INSERT avoids PostgREST's ON CONFLICT path, which evaluates the
+      // SELECT policy before the first membership row exists. Preserve
+      // ignore-duplicates semantics when a retry hits the unique constraint.
+      try {
+        await _client.from(table).insert(values);
+      } on PostgrestException catch (error) {
+        if (error.code == '23505') return;
+        rethrow;
+      }
+      return;
+    }
+    await _client
+        .from(table)
+        .upsert(
+          values,
+          onConflict: onConflict,
+          ignoreDuplicates: ignoreDuplicates,
+        );
   }
 
   @override
@@ -45,7 +70,7 @@ class SupabaseWriteExecutor implements BackendWriteExecutor {
     String id, {
     String idColumn = 'id',
   }) async {
-    await _client.from(table).update(values).eq(idColumn, id).select();
+    await _client.from(table).update(values).eq(idColumn, id);
   }
 
   @override

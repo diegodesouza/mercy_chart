@@ -5,131 +5,54 @@
 #
 # Note that changes to this file are not watched automatically.
 # The service needs to be restarted or redeployed for changes to take effect.
+#
+# All chart tables are synced through one multi-query stream. The
+# `my_families` CTE keeps the family membership lookup in a single place so
+# every table uses the same access boundary and avoids nested subqueries that
+# PowerSync's stream evaluator does not resolve reliably.
 
 config:
   edition: 3
 
 streams:
   # =============================
-  # families - User's owned or joined families (auto-synced)
+  # chart_data - Everything belonging to the user's owned or joined families
   # =============================
-  families:
+  chart_data:
     auto_subscribe: true
-    query: |
-      SELECT id, name, owner_id, created_at
-      FROM families
-      WHERE auth.parameter('is_anonymous') = false
-        AND (
-          owner_id = auth.user_id()
-          OR id IN (
-            SELECT family_id FROM family_members
-            WHERE user_id = auth.user_id()
-          )
-        )
-
-  # =============================
-  # family_members - Members of user's families
-  # =============================
-  family_members:
-    auto_subscribe: true
-    query: |
-      SELECT * FROM family_members fm
-      WHERE auth.parameter('is_anonymous') = false
-        AND family_id IN (
-          SELECT id FROM families
-          WHERE owner_id = auth.user_id()
-            OR id IN (
-              SELECT family_id FROM family_members
-              WHERE user_id = auth.user_id()
-            )
-        )
-
-  # =============================
-  # children - Children in user's families
-  # =============================
-  children:
-    auto_subscribe: true
-    query: |
-      SELECT * FROM children c
-      WHERE auth.parameter('is_anonymous') = false
-        AND family_id IN (
-          SELECT id FROM families
-          WHERE owner_id = auth.user_id()
-            OR id IN (
-              SELECT family_id FROM family_members
-              WHERE user_id = auth.user_id()
-            )
-        )
-
-  # =============================
-  # prizes - Prizes given to children
-  # =============================
-  prizes:
-    auto_subscribe: true
-    query: |
-      SELECT * FROM prizes p
-      WHERE auth.parameter('is_anonymous') = false
-        AND child_id IN (
-          SELECT id FROM children
-          WHERE family_id IN (
-            SELECT id FROM families
-            WHERE owner_id = auth.user_id()
-              OR id IN (
-                SELECT family_id FROM family_members
-                WHERE user_id = auth.user_id()
-              )
-          )
-        )
-
-  # =============================
-  # x_marks - Activity tracking for children
-  # =============================
-  x_marks:
-    auto_subscribe: true
-    query: |
-      SELECT * FROM x_marks xm
-      WHERE auth.parameter('is_anonymous') = false
-        AND child_id IN (
-          SELECT id FROM children
-          WHERE family_id IN (
-            SELECT id FROM families
-            WHERE owner_id = auth.user_id()
-              OR id IN (
-                SELECT family_id FROM family_members
-                WHERE user_id = auth.user_id()
-              )
-          )
-        )
-
-  # =============================
-  # chart_state - User's chart data
-  # =============================
-  chart_state:
-    auto_subscribe: true
-    query: |
-      SELECT * FROM chart_state cs
-      WHERE auth.parameter('is_anonymous') = false
-        AND child_id IN (
-          SELECT id FROM children
-          WHERE family_id IN (
-            SELECT id FROM families
-            WHERE owner_id = auth.user_id()
-              OR id IN (
-                SELECT family_id FROM family_members
-                WHERE user_id = auth.user_id()
-              )
-          )
-        )
-
-  # =============================
-  # invites - Family invites for user
-  # =============================
-  invites:
-    auto_subscribe: true
-    query: |
-      SELECT * FROM invites i
-      WHERE auth.parameter('is_anonymous') = false
-        AND family_id IN (
-          SELECT family_id FROM family_members
-          WHERE user_id = auth.user_id()
-        )
+    with:
+      my_families: |
+        SELECT family_id FROM family_members
+        WHERE user_id = auth.user_id()
+    queries:
+      # families - User's owned or joined families
+      - |
+        SELECT * FROM families
+        WHERE id IN my_families
+      # family_members - Members of user's families
+      - |
+        SELECT * FROM family_members
+        WHERE family_id IN my_families
+      # children - Children in user's families
+      - |
+        SELECT * FROM children
+        WHERE family_id IN my_families
+      # prizes - Prizes given to children
+      - |
+        SELECT prizes.* FROM prizes
+        JOIN children ON prizes.child_id = children.id
+        WHERE children.family_id IN my_families
+      # x_marks - Activity tracking for children
+      - |
+        SELECT x_marks.* FROM x_marks
+        JOIN children ON x_marks.child_id = children.id
+        WHERE children.family_id IN my_families
+      # chart_state - Chart data for children
+      - |
+        SELECT chart_state.* FROM chart_state
+        JOIN children ON chart_state.child_id = children.id
+        WHERE children.family_id IN my_families
+      # invites - Family invites
+      - |
+        SELECT * FROM invites
+        WHERE family_id IN my_families

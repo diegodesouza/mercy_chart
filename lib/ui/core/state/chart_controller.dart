@@ -280,6 +280,11 @@ class ChartController extends Notifier<AppChartState> {
     );
     await _repository.saveProfiles(updated);
     await _repository.saveActiveChildId(profile.id);
+    if (powerSync != null) {
+      await powerSync.hydrateSignedInChartCache(
+        ref.read(storageServiceProvider),
+      );
+    }
     await _syncFamilyData('child_added');
     return profile;
   }

@@ -13,6 +13,9 @@
 migrate_working_dir/
 .env
 *.env
+*.client.env
+*/node_modules
+*node_modules
 
 # IntelliJ related
 *.iml

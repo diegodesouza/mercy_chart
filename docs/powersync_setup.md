@@ -23,7 +23,9 @@ of them, and adds membership-scoped policies plus `accept_family_invite(text)`.
 1. Create a PowerSync Cloud instance (free tier: 2 GB/month, 50 clients).
 2. Apply the account-hardening migration after the base schema. It adds
    restrictive policies that reject anonymous Auth users and revokes direct
-   table access from the unauthenticated `anon` role.
+   table access from the unauthenticated `anon` role. Then apply
+   `20270101050000_family_members_self_select.sql` so users can read their own
+   membership row during family bootstrap.
 3. Run `supabase/powersync_role.sql` in Supabase after replacing the password.
    It creates `powersync_role` with `REPLICATION BYPASSRLS`, grants `SELECT` on
    all `public` tables, and creates the `powersync` logical replication
@@ -33,11 +35,16 @@ of them, and adds membership-scoped policies plus `accept_family_invite(text)`.
 5. Under **Client Auth**, enable **Use Supabase Auth** (JWT verified against
    the project's JWKS endpoint).
 6. Disable anonymous sign-ins in Supabase Auth settings and deploy
-   `powersync/sync-config.yaml` (Sync Streams, edition 3). Every stream is
-   auto-subscribed because the Flutter client does not create stream
-   subscriptions explicitly. The stream queries filter out anonymous JWTs and
-   include only owned or joined families. Deploy changes with
-   `powersync deploy sync-config --directory powersync`.
+   `powersync/sync-config.yaml` (Sync Streams, edition 3). The config uses one
+   auto-subscribed `chart_data` stream with a `my_families` CTE
+   (`SELECT family_id FROM family_members WHERE user_id = auth.user_id()`)
+   shared across all seven synced tables, so a user only receives rows for
+   owned or joined families. The Flutter client does not create stream
+   subscriptions explicitly. Do not add boolean JWT-claim filters such as
+   `auth.parameter('is_anonymous') = false`; in Sync Streams they evaluate to
+   no rows for valid JWTs and leave the client with an empty sync state.
+   Anonymous sessions are blocked by the app and by Supabase Auth settings.
+   Deploy changes with `powersync deploy sync-config --directory powersync`.
 
 ## 3. Flutter configuration (MC-043 / MC-044)
 
@@ -86,22 +93,32 @@ What is wired in code:
 - `lib/data/powersync/mutation_uploader.dart` — `SupabaseMutationUploader`
   implementing PowerSync v2 `MutationUploader`, converting SQLite integer
   booleans to Postgres booleans and applying writes through
-  `backend_write_executor.dart`. RLS/permission errors remain queued and are
-  reported for retry rather than being dropped. On owner sign-in, the app
-  adopts the existing Supabase family ID when a restored local family ID is
-  stale, repairs a missing membership with an insert before connecting, and
-  re-mirrors cached chart data so family-scoped RLS can authorize its writes.
+  `backend_write_executor.dart` without requesting returned rows, so RLS
+  `RETURNING` checks cannot reject membership bootstrap. Local-only guest rows
+  and their dependent
+  chart rows are skipped without entering upload transactions. Permanent
+  RLS/permission rejections are skipped and recorded in the local
+  `sync_dead_letters_v1` preference (capped at 100 entries) so one rejected
+  mutation cannot wedge later transactions; network and other transient
+  PostgREST errors remain queued for retry. On owner sign-in, the app adopts
+  the existing Supabase family ID when a restored local family ID is stale,
+  repairs a missing local membership, and re-mirrors cached chart data so
+  family-scoped RLS can authorize its writes.
 - `AuthController` calls `onSignedIn()` → `db.connect(...)` and
-  `onSignedOut()` → `db.disconnectAndClear()`.
+  `onSignedOut()` → `db.disconnectAndClear()`. If cloud connect fails, the sync
+  indicator switches to unavailable and the service retries with backoff
+  instead of silently staying offline.
 
 ## 4. Local data migration (MC-050)
 
 At startup, `PowerSyncService.open()` performs an idempotent legacy import only
 when the PowerSync database's local `legacy_shared_preferences_import_v2`
-marker is absent. Chart rows are inserted without overwriting existing PowerSync
-rows; family and account rows only fill missing records. The marker is written
-after the import succeeds. Then the app hydrates its synchronous in-memory
-compatibility cache from PowerSync and removes the old SharedPreferences copies
+marker is absent. Families and owner memberships are mirrored before chart rows
+so the upload queue is ordered `families` → `family_members` → `children` and
+their dependents. Chart rows are inserted without overwriting existing
+PowerSync rows; family and account rows only fill missing records. The marker
+is written after the import succeeds. Then the app hydrates its synchronous
+in-memory compatibility cache from PowerSync and removes the old SharedPreferences copies
 of profiles, history, families, memberships, invites, and legacy snapshots.
 
 After cutover, PowerSync's local SQLite database is the durable source for

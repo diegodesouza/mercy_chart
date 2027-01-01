@@ -159,6 +159,9 @@ class ChartScreen extends ConsumerWidget {
         builder: (_) => SetupScreen(existingProfile: existing),
       ),
     );
+    // After returning from SetupScreen, ensure chart state is refreshed
+    // to show the newly created child
+    await ref.read(chartControllerProvider.notifier).refreshAndCheckResets();
   }
 
   Future<bool> _ensureAuthorized(

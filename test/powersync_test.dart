@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 import 'package:mercy_chart/data/powersync/app_config.dart';
 import 'package:mercy_chart/data/powersync/backend_write_executor.dart';
@@ -24,7 +25,7 @@ import 'package:mercy_chart/ui/core/state/family_controller.dart';
 import 'package:powersync/powersync.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart'
-    show PostgrestException, SupabaseClient;
+    show AuthClientOptions, PostgrestException, SupabaseClient;
 
 class _WriteCall {
   const _WriteCall({
@@ -33,6 +34,7 @@ class _WriteCall {
     required this.id,
     required this.idColumn,
     this.onConflict,
+    this.ignoreDuplicates = false,
     this.values,
   });
 
@@ -41,6 +43,7 @@ class _WriteCall {
   final String id;
   final String idColumn;
   final String? onConflict;
+  final bool ignoreDuplicates;
   final Map<String, dynamic>? values;
 
   String get key => '$op $table';
@@ -77,6 +80,7 @@ class _RecordingWriter implements BackendWriteExecutor {
     String table,
     Map<String, dynamic> values, {
     String? onConflict,
+    bool ignoreDuplicates = false,
   }) async {
     _maybeFail('insert', table);
     calls.add(
@@ -86,6 +90,7 @@ class _RecordingWriter implements BackendWriteExecutor {
         id: (values['id'] ?? values['child_id'] ?? '').toString(),
         idColumn: 'id',
         onConflict: onConflict,
+        ignoreDuplicates: ignoreDuplicates,
         values: Map<String, dynamic>.from(values),
       ),
     );
@@ -141,6 +146,7 @@ class _Harness {
 Future<_Harness> _openHarness({
   AppConfig config = const AppConfig(),
   SupabaseClient? supabaseClient,
+  Future<void> Function(ConnectRequest request)? connectOverride,
 }) async {
   final directory = await Directory.systemTemp.createTemp('mercy_chart_ps_');
   final database = PowerSyncDatabase(
@@ -152,6 +158,7 @@ Future<_Harness> _openHarness({
     database: database,
     config: config,
     supabaseClient: supabaseClient,
+    connectOverride: connectOverride,
   );
   return _Harness(directory: directory, database: database, service: service);
 }
@@ -304,6 +311,108 @@ Future<StorageService> _memoryStorage({
   return StorageService(prefs);
 }
 
+http.StreamedResponse _jsonResponse(
+  http.BaseRequest request,
+  String body,
+  int status,
+) {
+  final bytes = utf8.encode(body);
+  return http.StreamedResponse(
+    Stream.value(bytes),
+    status,
+    headers: const {'content-type': 'application/json'},
+    contentLength: bytes.length,
+    request: request,
+  );
+}
+
+class _FakeSupabaseHttpClient extends http.BaseClient {
+  _FakeSupabaseHttpClient({this.familyMembersUpsertError});
+
+  final List<String> requests = [];
+  final List<http.BaseRequest> rawRequests = [];
+  final Map<String, Object?>? familyMembersUpsertError;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final path = request.url.path;
+    requests.add('${request.method} $path');
+    rawRequests.add(request);
+    if (request.method == 'GET' && path.endsWith('/rest/v1/family_members')) {
+      return _jsonResponse(request, '[]', 200);
+    }
+    if (request.method == 'POST' && path.endsWith('/rest/v1/family_members')) {
+      final error = familyMembersUpsertError;
+      if (error != null) {
+        return _jsonResponse(request, jsonEncode(error), 409);
+      }
+    }
+    return _jsonResponse(request, '[]', 200);
+  }
+}
+
+class _FailingOwnerLookupRemoteAuth implements RemoteAuthGateway {
+  _FailingOwnerLookupRemoteAuth(this._session);
+
+  final RemoteAuthSession _session;
+
+  @override
+  RemoteAuthSession? get currentSession => _session;
+
+  @override
+  Future<List<Family>> getOwnedFamilies(String userId) async {
+    throw StateError('remote unavailable');
+  }
+
+  @override
+  Future<RemoteAuthSession> signInWithIdToken({
+    required AuthProvider provider,
+    required String idToken,
+  }) async => throw UnimplementedError();
+
+  @override
+  Future<RemoteAuthSession> signInWithPassword({
+    required String email,
+    required String password,
+  }) async => throw UnimplementedError();
+
+  @override
+  Future<void> signOut() async {}
+
+  @override
+  Future<RemoteAuthSession> signUp({
+    required String email,
+    required String password,
+  }) async => throw UnimplementedError();
+}
+
+Future<SupabaseClient> _cloudSupabaseClient({
+  String userId = _ownerId,
+  _FakeSupabaseHttpClient? httpClient,
+}) async {
+  final client = SupabaseClient(
+    'https://example.supabase.co',
+    'publishable-key',
+    authOptions: const AuthClientOptions(autoRefreshToken: false),
+    httpClient: httpClient,
+  );
+  await client.auth.recoverSession(
+    jsonEncode({
+      'access_token': 'test-access-token',
+      'token_type': 'bearer',
+      'user': {
+        'id': userId,
+        'aud': 'authenticated',
+        'created_at': '2026-01-01T00:00:00.000Z',
+        'is_anonymous': false,
+        'app_metadata': <String, Object?>{},
+        'user_metadata': <String, Object?>{},
+      },
+    }),
+  );
+  return client;
+}
+
 void main() {
   group('MC-041 Supabase schema and RLS', () {
     late String sql;
@@ -365,18 +474,40 @@ void main() {
       expect(sql, contains('family_members_delete_owner'));
       expect(sql, contains('accept_family_invite'));
     });
+
+    test('lets a user select their own membership row for bootstrap writes', () {
+      final migration = File(
+        'supabase/migrations/20270101050000_family_members_self_select.sql',
+      ).readAsStringSync();
+      expect(
+        migration,
+        contains('drop policy if exists "family_members_select_family"'),
+      );
+      expect(
+        migration,
+        contains('create policy "family_members_select_family"'),
+      );
+      expect(migration, contains('user_id = auth.uid()'));
+      expect(migration, contains('public.is_family_member(family_id)'));
+    });
   });
 
   group('MC-042 PowerSync config and replication role', () {
     test('sync-config has edition 3 and account-scoped family streams', () {
       final yaml = File('powersync/sync-config.yaml').readAsStringSync();
       expect(yaml, contains('edition: 3'));
-      expect(yaml, contains('families:'));
-      expect(yaml, contains('auth.user_id()'));
-      expect(yaml, contains("auth.parameter('is_anonymous') = false"));
-      expect(yaml, contains('family_members'));
+      expect(yaml, contains('chart_data:'));
+      expect(yaml, contains('auto_subscribe: true'));
+      expect(yaml, contains('with:'));
+      expect(
+        yaml,
+        contains(
+          'SELECT family_id FROM family_members\n'
+          '        WHERE user_id = auth.user_id()',
+        ),
+      );
+      expect(yaml, isNot(contains("auth.parameter('is_anonymous')")));
       for (final table in syncedTableNames) {
-        expect(yaml, contains('$table:\n    auto_subscribe: true'));
         expect(yaml, contains('FROM $table'));
       }
     });
@@ -471,6 +602,7 @@ void main() {
         expect(writer.calls[2].id, 'invite-1');
         expect(writer.calls[3].values?['is_active'], isFalse);
         expect(writer.calls[4].onConflict, 'family_id,user_id');
+        expect(writer.calls[4].ignoreDuplicates, isTrue);
       },
     );
 
@@ -501,29 +633,236 @@ void main() {
       expect(writer.calls.any((call) => call.table == 'chart_state'), isTrue);
     });
 
-    test('keeps RLS-denied transactions queued for retry', () async {
-      final harness = await _openHarness();
-      addTearDown(harness.dispose);
-      await harness.database.execute(
-        'INSERT INTO children(id, family_id, name, created_at) '
-        'VALUES (?, ?, ?, ?)',
-        ['c1', 'f1', 'Maya', '2026-01-01T00:00:00.000Z'],
-      );
-      final writer = _RecordingWriter()..failWithRls.add('insert children');
-      final uploader = SupabaseMutationUploader(writer);
+    test(
+      'dead-letters RLS-denied rows and continues later transactions',
+      () async {
+        final harness = await _openHarness();
+        addTearDown(harness.dispose);
+        final db = harness.database;
+        await db.writeTransaction((tx) async {
+          await tx.execute(
+            'INSERT INTO families(id, name, owner_id, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            ['f1', 'Denied Family', 'u1', '2026-01-01T00:00:00.000Z'],
+          );
+        });
+        await db.writeTransaction((tx) async {
+          await tx.execute(
+            'INSERT INTO children(id, family_id, name, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            ['c1', 'f2', 'Maya', '2026-01-01T00:00:00.000Z'],
+          );
+        });
+        final writer = _RecordingWriter()..failWithRls.add('insert families');
+        final uploader = SupabaseMutationUploader(writer);
 
-      await expectLater(
-        uploader.uploadQueuedChanges(harness.database),
-        throwsA(isA<PostgrestException>()),
+        await uploader.drainAllQueuedChanges(db);
+
+        expect(
+          writer.calls.where(
+            (call) =>
+                call.op == 'insert' &&
+                call.table == 'children' &&
+                call.values?['id'] == 'c1',
+          ),
+          hasLength(1),
+        );
+        expect(await harness.service.pendingUploadCount(), 0);
+        final deadLetters = await db.getAll(
+          'SELECT value FROM local_preferences WHERE key = ?',
+          ['sync_dead_letters_v1'],
+        );
+        expect(deadLetters, hasLength(1));
+        final entries =
+            jsonDecode(deadLetters.single['value'] as String) as List<dynamic>;
+        expect(entries, hasLength(1));
+        expect((entries.single as Map)['table'], 'families');
+        expect((entries.single as Map)['id'], 'f1');
+        expect((entries.single as Map)['op'], 'PUT');
+        expect(
+          SupabaseMutationUploader.isRlsOrPermissionError(
+            const PostgrestException(
+              message: 'permission denied',
+              code: '42501',
+            ),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'skips local-only child dependents without wedging later uploads',
+      () async {
+        final harness = await _openHarness();
+        addTearDown(harness.dispose);
+        final db = harness.database;
+        await db.writeTransaction((tx) async {
+          await tx.execute(
+            'INSERT INTO children(id, family_id, name, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            [
+              'guest-child',
+              localOfflineFamilyId,
+              'Guest',
+              '2026-01-01T00:00:00.000Z',
+            ],
+          );
+          await tx.execute(
+            'INSERT INTO prizes(id, child_id, name, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            ['guest-prize', 'guest-child', 'Cake', '2026-01-01T00:00:00.000Z'],
+          );
+          await tx.execute(
+            'INSERT INTO chart_state(id, child_id, x_count, last_reset_at, '
+            'reset_mode) VALUES (?, ?, ?, ?, ?)',
+            [
+              'guest-state',
+              'guest-child',
+              0,
+              '2026-01-01T00:00:00.000Z',
+              'daily',
+            ],
+          );
+          await tx.execute(
+            'INSERT INTO x_marks(id, child_id, "timestamp", note, created_at) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [
+              'guest-mark',
+              'guest-child',
+              '2026-01-01T00:00:00.000Z',
+              'Guest mark',
+              '2026-01-01T00:00:00.000Z',
+            ],
+          );
+        });
+        await db.writeTransaction((tx) async {
+          await tx.execute(
+            "UPDATE prizes SET name = 'Updated' WHERE id = 'guest-prize'",
+          );
+          await tx.execute(
+            "UPDATE chart_state SET x_count = 1 WHERE id = 'guest-state'",
+          );
+          await tx.execute(
+            "UPDATE x_marks SET note = 'Updated' WHERE id = 'guest-mark'",
+          );
+        });
+        await db.writeTransaction((tx) async {
+          await tx.execute(
+            'INSERT INTO children(id, family_id, name, created_at) '
+            'VALUES (?, ?, ?, ?)',
+            ['real-child', 'real-family', 'Maya', '2026-01-01T00:00:00.000Z'],
+          );
+        });
+
+        final writer = _RecordingWriter();
+        final uploader = SupabaseMutationUploader(writer);
+        await uploader.drainAllQueuedChanges(db);
+
+        const dependentTables = {'prizes', 'chart_state', 'x_marks'};
+        expect(
+          writer.calls.where(
+            (call) =>
+                dependentTables.contains(call.table) ||
+                call.table == 'children' &&
+                    call.values?['family_id'] == localOfflineFamilyId,
+          ),
+          isEmpty,
+        );
+        expect(
+          writer.calls
+              .where(
+                (call) =>
+                    call.op == 'insert' &&
+                    call.table == 'children' &&
+                    call.values?['id'] == 'real-child',
+              )
+              .single
+              .values?['family_id'],
+          'real-family',
+        );
+        expect(await harness.service.pendingUploadCount(), 0);
+      },
+    );
+
+    test(
+      'backend writes omit representation selects to avoid bootstrap RLS failures',
+      () async {
+        final httpClient = _FakeSupabaseHttpClient();
+        final supabase = await _cloudSupabaseClient(httpClient: httpClient);
+        final executor = SupabaseWriteExecutor(supabase);
+
+        await executor.insert(
+          'family_members',
+          {
+            'id': 'member-1',
+            'family_id': 'family-1',
+            'user_id': _ownerId,
+            'role': 'owner',
+          },
+          onConflict: 'family_id,user_id',
+          ignoreDuplicates: true,
+        );
+        await executor.update(
+          'family_members',
+          {'role': 'owner'},
+          'member-1',
+        );
+
+        final writes = httpClient.rawRequests
+            .where((request) => request.url.path.endsWith('/family_members'))
+            .toList();
+        expect(writes, hasLength(2));
+        expect(
+          writes.map((request) => request.method),
+          containsAll(['POST', 'PATCH']),
+        );
+        for (final request in writes) {
+          expect(request.url.queryParameters, isNot(contains('select')));
+          final prefer = request.headers.entries
+              .where((entry) => entry.key.toLowerCase() == 'prefer')
+              .map((entry) => entry.value.toLowerCase())
+              .join(',');
+          expect(prefer, isNot(contains('return=representation')));
+          expect(
+            prefer,
+            isNot(contains('resolution=')),
+            reason: 'Membership bootstrap must be a plain insert; ON CONFLICT '
+                'also checks SELECT visibility before the row exists.',
+          );
+        }
+      },
+    );
+
+    test('backend insert treats an existing membership as success', () async {
+      final httpClient = _FakeSupabaseHttpClient(
+        familyMembersUpsertError: const {
+          'code': '23505',
+          'message': 'duplicate key value violates unique constraint',
+          'details': null,
+          'hint': null,
+        },
+      );
+      final supabase = await _cloudSupabaseClient(httpClient: httpClient);
+      final executor = SupabaseWriteExecutor(supabase);
+
+      await executor.insert(
+        'family_members',
+        {
+          'id': 'member-1',
+          'family_id': 'family-1',
+          'user_id': _ownerId,
+          'role': 'owner',
+        },
+        onConflict: 'family_id,user_id',
+        ignoreDuplicates: true,
       );
 
-      expect(writer.calls, isEmpty);
-      expect(await harness.service.pendingUploadCount(), greaterThan(0));
       expect(
-        SupabaseMutationUploader.isRlsOrPermissionError(
-          const PostgrestException(message: 'permission denied', code: '42501'),
+        httpClient.requests.where(
+          (request) => request.contains('/rest/v1/family_members'),
         ),
-        isTrue,
+        hasLength(1),
       );
     });
 
@@ -1546,6 +1885,188 @@ void main() {
       );
     });
 
+    test(
+      'stale family hydration does not clear the active family cache',
+      () async {
+        final directory = await Directory.systemTemp.createTemp(
+          'mercy_chart_family_hydration_',
+        );
+        addTearDown(() async {
+          if (directory.existsSync()) {
+            await directory.delete(recursive: true);
+          }
+        });
+
+        final storage = await _memoryStorage();
+        const userId = '10000000-0000-4000-8000-000000000011';
+        const staleFamilyId = '20000000-0000-4000-8000-000000000022';
+        const activeFamilyId = '30000000-0000-4000-8000-000000000033';
+        final profile = ChildProfile(
+          id: 'child-1',
+          name: 'Maya',
+          avatarEmoji: '🌟',
+          avatarColorValue: 0xFF2D7D6F,
+          prizes: const [],
+          resetFrequency: ResetFrequency.daily,
+          lastResetAt: DateTime.utc(2026, 12, 27),
+        );
+        await storage.saveProfiles([profile]);
+        await storage.saveActiveChildId(profile.id);
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: userId,
+            email: 'parent@example.com',
+            provider: AuthProvider.email,
+            familyId: staleFamilyId,
+            createdAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+        await storage.saveCurrentUserId(userId);
+
+        final service = await PowerSyncService.open(
+          legacyStorage: storage,
+          databasePath: '${directory.path}/test.sqlite',
+          initializeSupabase: false,
+        );
+        addTearDown(service.dispose);
+        await service.database.execute(
+          'UPDATE children SET family_id = ? WHERE id = ?',
+          [activeFamilyId, profile.id],
+        );
+
+        await service.onSignedIn(userId: userId, familyId: staleFamilyId);
+        final staleHydration = service.hydrateChartCacheFromPowerSync(storage);
+        await service.onSignedIn(userId: userId, familyId: activeFamilyId);
+
+        expect(await staleHydration, isFalse);
+        expect(storage.loadProfiles(), [profile]);
+        expect(storage.loadActiveChildId(), profile.id);
+      },
+    );
+
+    test(
+      'hydrates the signed-in family when the storage family is empty',
+      () async {
+        final harness = await _openHarness();
+        addTearDown(harness.dispose);
+        await _seedFamily(harness);
+
+        final storage = await _memoryStorage();
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: 'other',
+            email: 'other@example.com',
+            provider: AuthProvider.email,
+            familyId: 'empty-family',
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        ]);
+        await storage.saveCurrentUserId('other');
+        await storage.saveProfiles([
+          ChildProfile(
+            id: 'stale-child',
+            name: 'Stale child',
+            avatarEmoji: '🌟',
+            avatarColorValue: 0xFF2D7D6F,
+            prizes: const [],
+            resetFrequency: ResetFrequency.daily,
+            lastResetAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+        await storage.saveActiveChildId('stale-child');
+
+        await harness.service.onSignedIn(userId: _ownerId, familyId: _familyId);
+
+        final changed = await harness.service.hydrateChartCacheFromPowerSync(
+          storage,
+          force: true,
+        );
+
+        expect(changed, isTrue);
+        final profiles = storage.loadProfiles();
+        expect(profiles, hasLength(1));
+        expect(profiles.single.id, _childId);
+        expect(profiles.single.name, 'Maya');
+        expect(storage.loadActiveChildId(), _childId);
+      },
+    );
+
+    test(
+      'addChild reloads the signed-in family when the storage family is stale',
+      () async {
+        final harness = await _openHarness();
+        addTearDown(harness.dispose);
+        await _seedFamily(harness);
+
+        final storage = await _memoryStorage();
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: 'other',
+            email: 'other@example.com',
+            provider: AuthProvider.email,
+            familyId: 'empty-family',
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        ]);
+        await storage.saveCurrentUserId('other');
+        await storage.saveProfiles([
+          ChildProfile(
+            id: 'stale-child',
+            name: 'Stale child',
+            avatarEmoji: '🌟',
+            avatarColorValue: 0xFF2D7D6F,
+            prizes: const [],
+            resetFrequency: ResetFrequency.daily,
+            lastResetAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+        await storage.saveActiveChildId('stale-child');
+
+        await harness.service.onSignedIn(userId: _ownerId, familyId: _familyId);
+
+        final container = ProviderContainer(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            powerSyncServiceProvider.overrideWithValue(harness.service),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        final profile = await container
+            .read(chartControllerProvider.notifier)
+            .addChild(
+              name: 'Noah',
+              avatarEmoji: '🌟',
+              avatarColorValue: 0xFF2D7D6F,
+              prizes: [
+                PrizeConfig(
+                  id: 'prize-noah',
+                  name: 'Ice cream treat',
+                  emoji: '🍦',
+                  category: PrizeCategory.treat,
+                  colorValue: 0xFFE09132,
+                  period: PrizePeriod.daily,
+                  isActive: true,
+                ),
+              ],
+              resetFrequency: ResetFrequency.daily,
+            );
+
+        await _settle(200);
+        final state = container.read(chartControllerProvider);
+        expect(
+          state.profiles.any((child) => child.id == profile.id),
+          isTrue,
+          reason: 'the newly created child must be visible',
+        );
+        expect(
+          state.profiles.any((child) => child.id == 'stale-child'),
+          isFalse,
+          reason: 'a stale storage family must not clobber the chart',
+        );
+      },
+    );
+
     test('PowerSync remains the durable source after legacy cutover', () async {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
@@ -2047,6 +2568,368 @@ void main() {
         );
         expect(membershipIndex, greaterThanOrEqualTo(0));
         expect(childIndex, greaterThan(membershipIndex));
+      },
+    );
+  });
+
+  group('MC-051 sync activation and legacy upload ordering', () {
+    test('owner sign-in connects before the remote family exists', () async {
+      const userId = '10000000-0000-4000-8000-000000000001';
+      const familyId = '20000000-0000-4000-8000-000000000002';
+      final httpClient = _FakeSupabaseHttpClient(
+        familyMembersUpsertError: const {
+          'code': '23503',
+          'message': 'insert or update on table "family_members" violates foreign key constraint',
+          'details': null,
+          'hint': null,
+        },
+      );
+      final supabase = await _cloudSupabaseClient(
+        userId: userId,
+        httpClient: httpClient,
+      );
+      final connects = <ConnectRequest>[];
+      final harness = await _openHarness(
+        config: const AppConfig(
+          supabaseUrl: 'https://example.supabase.co',
+          supabasePublishableKey: 'publishable-key',
+          powersyncUrl: 'https://example.powersync.test',
+        ),
+        supabaseClient: supabase,
+        connectOverride: (request) async {
+          connects.add(request);
+        },
+      );
+      addTearDown(harness.dispose);
+      await _seedFamily(harness, familyId: familyId, ownerId: userId);
+      await _seedLocalUser(
+        harness,
+        id: userId,
+        email: 'owner@example.com',
+        familyId: familyId,
+      );
+      await _clearCrudQueue(harness.database);
+
+      await harness.service.onSignedIn(
+        userId: userId,
+        familyId: familyId,
+        ownerFamilyId: familyId,
+        email: 'owner@example.com',
+        accessToken: 'test-access-token',
+      );
+
+      expect(connects, hasLength(1));
+      expect(
+        httpClient.requests.where(
+          (request) => request.contains('/rest/v1/family_members'),
+        ),
+        isEmpty,
+      );
+    });
+
+    test(
+      'restored session still connects when owner membership lookup fails',
+      () async {
+        const userId = '10000000-0000-4000-8000-000000000001';
+        const familyId = '20000000-0000-4000-8000-000000000002';
+        final now = DateTime.utc(2026, 12, 27);
+        final storage = await _memoryStorage();
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: userId,
+            email: 'parent@example.com',
+            provider: AuthProvider.email,
+            familyId: familyId,
+            createdAt: now,
+          ),
+        ]);
+        await storage.saveFamilies([
+          Family(id: familyId, ownerId: userId, name: 'Family', createdAt: now),
+        ]);
+        await storage.saveFamilyMembers([
+          FamilyMember(
+            familyId: familyId,
+            userId: userId,
+            role: FamilyRole.owner,
+            joinedAt: now,
+          ),
+        ]);
+        await storage.saveCurrentUserId(userId);
+
+        final supabase = await _cloudSupabaseClient(userId: userId);
+        final connects = <ConnectRequest>[];
+        final harness = await _openHarness(
+          config: const AppConfig(
+            supabaseUrl: 'https://example.supabase.co',
+            supabasePublishableKey: 'publishable-key',
+            powersyncUrl: 'https://example.powersync.test',
+          ),
+          supabaseClient: supabase,
+          connectOverride: (request) async {
+            connects.add(request);
+          },
+        );
+        addTearDown(harness.dispose);
+        final remote = _FailingOwnerLookupRemoteAuth(
+          RemoteAuthSession(
+            userId: userId,
+            email: 'parent@example.com',
+            accessToken: 'test-token',
+            expiresAt: DateTime.utc(2027, 1, 1),
+          ),
+        );
+        final container = ProviderContainer(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            powerSyncServiceProvider.overrideWithValue(harness.service),
+            authServiceProvider.overrideWithValue(
+              AuthService(
+                storageService: storage,
+                remoteAuth: remote,
+                requireRemoteAuth: true,
+              ),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(container.read(authControllerProvider).isSignedIn, isTrue);
+        await _settle(50);
+        expect(connects, hasLength(1));
+      },
+    );
+
+    test(
+      'connect failure surfaces unavailable and retries on next sign-in',
+      () async {
+        const userId = '10000000-0000-4000-8000-000000000001';
+        const familyId = '20000000-0000-4000-8000-000000000002';
+        final supabase = await _cloudSupabaseClient(userId: userId);
+        var attempts = 0;
+        final harness = await _openHarness(
+          config: const AppConfig(
+            supabaseUrl: 'https://example.supabase.co',
+            supabasePublishableKey: 'publishable-key',
+            powersyncUrl: 'https://example.powersync.test',
+          ),
+          supabaseClient: supabase,
+          connectOverride: (request) async {
+            attempts++;
+            if (attempts == 1) {
+              throw StateError('connect failed');
+            }
+          },
+        );
+        addTearDown(harness.dispose);
+        await _seedFamily(harness, familyId: familyId, ownerId: userId);
+        await _seedLocalUser(
+          harness,
+          id: userId,
+          email: 'owner@example.com',
+          familyId: familyId,
+        );
+
+        await harness.service.onSignedIn(userId: userId, familyId: familyId);
+        expect(
+          harness.service.syncIndicator.status,
+          SyncIndicatorStatus.unavailable,
+        );
+
+        await harness.service.onSignedIn(userId: userId, familyId: familyId);
+        expect(attempts, 2);
+        expect(
+          harness.service.syncIndicator.status,
+          isNot(SyncIndicatorStatus.unavailable),
+        );
+      },
+    );
+
+    test('legacy migration queues family and owner before children', () async {
+      final temp = await Directory.systemTemp.createTemp(
+        'mercy_chart_legacy_order_',
+      );
+      addTearDown(() async {
+        if (temp.existsSync()) {
+          await temp.delete(recursive: true);
+        }
+      });
+      final storage = await _memoryStorage();
+      const ownerId = '10000000-0000-4000-8000-000000000001';
+      const familyId = '20000000-0000-4000-8000-000000000002';
+      final now = DateTime.utc(2026, 12, 27);
+      await storage.saveAuthUsers([
+        UserAccount(
+          id: ownerId,
+          email: 'parent@example.com',
+          provider: AuthProvider.email,
+          familyId: familyId,
+          createdAt: now,
+        ),
+      ]);
+      await storage.saveFamilies([
+        Family(id: familyId, ownerId: ownerId, name: 'Family', createdAt: now),
+      ]);
+      await storage.saveFamilyMembers([
+        FamilyMember(
+          familyId: familyId,
+          userId: ownerId,
+          role: FamilyRole.owner,
+          joinedAt: now,
+        ),
+      ]);
+      await storage.saveCurrentUserId(ownerId);
+      await storage.saveProfiles([
+        ChildProfile(
+          id: 'legacy-child',
+          name: 'Maya',
+          avatarEmoji: '🌟',
+          avatarColorValue: 0xFF2D7D6F,
+          prizes: const [],
+          resetFrequency: ResetFrequency.daily,
+          lastResetAt: now,
+        ),
+      ]);
+
+      final service = await PowerSyncService.open(
+        legacyStorage: storage,
+        databasePath: '${temp.path}/mercy_chart.sqlite',
+        initializeSupabase: false,
+      );
+      addTearDown(service.dispose);
+
+      final operations = await _crudEntries(service.database);
+      final familyIndex = operations.indexWhere(
+        (op) => op['type'] == 'families' && op['op'] == 'PUT',
+      );
+      final memberIndex = operations.indexWhere(
+        (op) => op['type'] == 'family_members' && op['op'] == 'PUT',
+      );
+      final childIndex = operations.indexWhere(
+        (op) => op['type'] == 'children' && op['op'] == 'PUT',
+      );
+      expect(familyIndex, greaterThanOrEqualTo(0));
+      expect(memberIndex, greaterThan(familyIndex));
+      expect(childIndex, greaterThan(memberIndex));
+    });
+
+    test(
+      'local-only legacy rows upload under the signed-in family after sign-in',
+      () async {
+        final temp = await Directory.systemTemp.createTemp(
+          'mercy_chart_legacy_reupload_',
+        );
+        addTearDown(() async {
+          if (temp.existsSync()) {
+            await temp.delete(recursive: true);
+          }
+        });
+        final storage = await _memoryStorage();
+        final now = DateTime.utc(2026, 12, 27);
+        final mark = XMark(
+          timestamp: DateTime.utc(2026, 12, 27, 9),
+          note: 'Helped out',
+          childId: 'legacy-child',
+        );
+        final profile = ChildProfile(
+          id: 'legacy-child',
+          name: 'Maya',
+          avatarEmoji: '🌟',
+          avatarColorValue: 0xFF2D7D6F,
+          prizes: const [
+            PrizeConfig(
+              id: 'legacy-prize',
+              name: 'Cake',
+              emoji: '🎂',
+              category: PrizeCategory.treat,
+              colorValue: 0xFFE09132,
+            ),
+          ],
+          xMarks: [mark],
+          lastResetAt: now,
+        );
+        await storage.saveProfiles([profile]);
+        await storage.saveActiveChildId(profile.id);
+        await storage.saveXMarkHistory([mark]);
+
+        final service = await PowerSyncService.open(
+          legacyStorage: storage,
+          databasePath: '${temp.path}/mercy_chart.sqlite',
+          initializeSupabase: false,
+        );
+        addTearDown(service.dispose);
+        expect(
+          await service.childrenForFamily(localOfflineFamilyId),
+          hasLength(1),
+        );
+
+        const userId = '10000000-0000-4000-8000-000000000001';
+        const familyId = '20000000-0000-4000-8000-000000000002';
+        await storage.saveFamilies([
+          Family(id: familyId, ownerId: userId, name: 'Family', createdAt: now),
+        ]);
+        await storage.saveFamilyMembers([
+          FamilyMember(
+            familyId: familyId,
+            userId: userId,
+            role: FamilyRole.owner,
+            joinedAt: now,
+          ),
+        ]);
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: userId,
+            email: 'parent@example.com',
+            provider: AuthProvider.email,
+            familyId: familyId,
+            createdAt: now,
+          ),
+        ]);
+        await storage.saveCurrentUserId(userId);
+        await service.onSignedIn(userId: userId, familyId: familyId);
+
+        final writer = _RecordingWriter();
+        final uploader = SupabaseMutationUploader(writer);
+        await uploader.drainAllQueuedChanges(service.database);
+
+        final calls = writer.calls;
+        expect(
+          calls.where(
+            (call) =>
+                call.values?['family_id']?.toString() == localOfflineFamilyId,
+          ),
+          isEmpty,
+        );
+        final familyIndex = calls.indexWhere(
+          (call) => call.op == 'insert' && call.table == 'families',
+        );
+        final memberIndex = calls.indexWhere(
+          (call) => call.op == 'insert' && call.table == 'family_members',
+        );
+        final childIndex = calls.indexWhere(
+          (call) => call.op == 'insert' && call.table == 'children',
+        );
+        final prizeIndex = calls.indexWhere(
+          (call) => call.op == 'insert' && call.table == 'prizes',
+        );
+        final stateIndex = calls.indexWhere(
+          (call) => call.op == 'insert' && call.table == 'chart_state',
+        );
+        final markIndex = calls.indexWhere(
+          (call) => call.op == 'insert' && call.table == 'x_marks',
+        );
+        expect(familyIndex, greaterThanOrEqualTo(0));
+        expect(memberIndex, greaterThan(familyIndex));
+        expect(childIndex, greaterThan(memberIndex));
+        expect(prizeIndex, greaterThan(childIndex));
+        expect(stateIndex, greaterThan(childIndex));
+        expect(markIndex, greaterThan(childIndex));
+        expect(
+          calls
+              .where((call) => call.op == 'insert' && call.table == 'children')
+              .single
+              .values?['family_id'],
+          familyId,
+        );
       },
     );
   });

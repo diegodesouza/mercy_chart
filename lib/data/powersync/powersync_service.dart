@@ -49,6 +49,7 @@ class PowerSyncService {
     required this.database,
     required this.config,
     SupabaseClient? supabaseClient,
+    this._connectOverride,
   }) : _supabase = supabaseClient {
     _updatesSubscription = database.updates.listen((_) {
       _scheduleSyncStateRefresh();
@@ -103,6 +104,7 @@ class PowerSyncService {
   final PowerSyncDatabase database;
   final AppConfig config;
   final SupabaseClient? _supabase;
+  final Future<void> Function(ConnectRequest request)? _connectOverride;
   SupabaseAuthenticator? _authenticator;
 
   StreamSubscription<void>? _updatesSubscription;
@@ -114,8 +116,12 @@ class PowerSyncService {
   SyncStatus? _lastSyncStatus;
   bool _signedIn = false;
   bool _connecting = false;
+  bool _connectFailed = false;
+  int _connectRetryAttempt = 0;
+  Timer? _connectRetryTimer;
   String? _currentUserId;
   String? _signedInFamilyId;
+  String? _lastChartHydrationDiagnostic;
   int _pendingChanges = 0;
   Timer? _syncRefreshTimer;
 
@@ -201,9 +207,11 @@ class PowerSyncService {
 
     if (legacyStorage != null) {
       if (!await service._legacyImportComplete()) {
-        await service.migrateFromLegacy(legacyStorage, force: true);
+        // Families and owner memberships must be uploaded before any chart
+        // rows that depend on them, so mirror them ahead of the chart import.
         await service._mirrorFamilyData(legacyStorage, preserveExisting: true);
         await service._mirrorAuthUsers(legacyStorage, preserveExisting: true);
+        await service.migrateFromLegacy(legacyStorage, force: true);
         await service._mirrorPreferences(legacyStorage);
         await service._markLegacyImportComplete();
       }
@@ -234,16 +242,19 @@ class PowerSyncService {
     required PowerSyncDatabase database,
     AppConfig config = const AppConfig(),
     SupabaseClient? supabaseClient,
+    Future<void> Function(ConnectRequest request)? connectOverride,
   }) {
     return PowerSyncService._(
       database: database,
       config: config,
       supabaseClient: supabaseClient,
+      connectOverride: connectOverride,
     );
   }
 
   bool get isSignedIn => _signedIn;
   String? get currentUserId => _currentUserId;
+  String? get signedInFamilyId => _signedInFamilyId;
   SupabaseClient? get supabaseClient => _supabase;
   bool get isCloudConfigured => config.isCloudEnabled;
   SyncStatus? get lastSyncStatus => _lastSyncStatus;
@@ -251,6 +262,7 @@ class PowerSyncService {
   Future<void> dispose() async {
     _disposed = true;
     _syncRefreshTimer?.cancel();
+    _connectRetryTimer?.cancel();
     await _updatesSubscription?.cancel();
     await _statusSubscription?.cancel();
     await _authSubscription?.cancel();
@@ -268,6 +280,8 @@ class PowerSyncService {
   Future<void> onSignedIn({
     required String userId,
     String? familyId,
+    // Kept for call-site compatibility. Owner membership is uploaded by
+    // PowerSync itself after the family row, so no REST preflight is needed.
     String? ownerFamilyId,
     String? email,
     String? accessToken,
@@ -275,66 +289,184 @@ class PowerSyncService {
     _signedIn = true;
     _currentUserId = userId;
     _signedInFamilyId = familyId;
+
+    if (familyId != null && familyId.isNotEmpty) {
+      try {
+        await _rebaseLocalOfflineQueue(familyId);
+      } on Object catch (error, stackTrace) {
+        // Local queue repair must never prevent PowerSync from connecting;
+        // the uploader still skips sentinel rows if repair is incomplete.
+        developer.log(
+          'Could not rebase local-only guest rows on sign-in.',
+          name: 'MercyChart.PowerSync',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }
+    }
+
     await _refreshSyncIndicator();
 
     if (!isCloudConfigured) {
       return _emitSyncIndicator();
     }
 
-    if (ownerFamilyId != null) {
-      try {
-        await _ensureRemoteOwnerMembership(userId, ownerFamilyId);
-      } on Exception catch (error, stackTrace) {
-        developer.log(
-          'Could not ensure owner membership before PowerSync connect.',
-          name: 'MercyChart.PowerSync',
-          error: error,
-          stackTrace: stackTrace,
-        );
-        rethrow;
-      }
-    }
-
     await _connect();
   }
 
-  Future<void> _ensureRemoteOwnerMembership(
-    String userId,
-    String familyId,
-  ) async {
-    final client = _supabase;
-    if (client == null || client.auth.currentSession == null) {
-      throw Exception('Supabase session is required to repair family access.');
-    }
+  /// Re-queues rows created before sign-in under the signed-in family.
+  ///
+  /// Guest writes were queued against [localOfflineFamilyId], which must never
+  /// be uploaded. Once a real family is known, discard those queued guest
+  /// transactions and re-insert the local rows so PowerSync uploads them in
+  /// dependency order (families -> members -> children -> dependents).
+  Future<void> _rebaseLocalOfflineQueue(String familyId) async {
+    if (familyId == localOfflineFamilyId) return;
 
-    final existing = await client
-        .from('family_members')
-        .select('id')
-        .eq('family_id', familyId)
-        .eq('user_id', userId)
-        .maybeSingle();
-    if (existing != null) {
-      return;
-    }
-
-    final localMembers = await database.getAll(
-      'SELECT id, joined_at FROM family_members '
-      'WHERE family_id = ? AND user_id = ? LIMIT 1',
-      [familyId, userId],
+    final transactions = await database.getCrudTransactions().toList();
+    final guestChildIds = <String>{};
+    final localOfflineChildren = await database.getAll(
+      'SELECT id FROM children WHERE family_id = ?',
+      [localOfflineFamilyId],
     );
-    if (localMembers.isEmpty) {
-      throw Exception(
-        'Owner membership was not mirrored into the local PowerSync database.',
-      );
+    for (final row in localOfflineChildren) {
+      guestChildIds.add(row['id'] as String);
+    }
+    final rebasedChildIds = <String>{};
+    for (final transaction in transactions) {
+      for (final entry in transaction.crud) {
+        if (entry.table != 'children') continue;
+        if (entry.opData?['family_id'] == localOfflineFamilyId) {
+          guestChildIds.add(entry.id);
+        } else if (entry.op == UpdateType.put &&
+            entry.opData?['family_id'] == familyId) {
+          rebasedChildIds.add(entry.id);
+        }
+      }
+    }
+    if (guestChildIds.isEmpty) return;
+
+    final guestRowKeys = <String>{};
+    for (final childId in guestChildIds) {
+      guestRowKeys.add('children|$childId');
+      for (final table in _childDependentTables) {
+        final rows = await database.getAll(
+          'SELECT id FROM "$table" WHERE child_id = ?',
+          [childId],
+        );
+        for (final row in rows) {
+          guestRowKeys.add('$table|${row['id']}');
+        }
+      }
+    }
+    for (final transaction in transactions) {
+      for (final entry in transaction.crud) {
+        if (_childDependentTables.contains(entry.table)) {
+          final childId = entry.opData?['child_id'];
+          if (childId is String && guestChildIds.contains(childId)) {
+            guestRowKeys.add('${entry.table}|${entry.id}');
+          }
+        }
+      }
     }
 
-    await client.from('family_members').insert({
-      'id': localMembers.first['id'],
-      'family_id': familyId,
-      'user_id': userId,
-      'role': 'owner',
-      'joined_at': localMembers.first['joined_at'],
+    bool isGuestEntry(CrudEntry entry) {
+      if (entry.table == 'families' && entry.id == localOfflineFamilyId) {
+        return true;
+      }
+      if (entry.opData?['family_id'] == familyId) return false;
+      if (entry.opData?['family_id'] == localOfflineFamilyId) return true;
+      return guestRowKeys.contains('${entry.table}|${entry.id}');
+    }
+
+    var leadingGuestTransactions = 0;
+    for (final transaction in transactions) {
+      if (transaction.crud.every(isGuestEntry)) {
+        leadingGuestTransactions++;
+      } else {
+        break;
+      }
+    }
+    if (leadingGuestTransactions > 0) {
+      await transactions[leadingGuestTransactions - 1].complete();
+    }
+
+    final childrenToRebase = guestChildIds
+        .where((id) => !rebasedChildIds.contains(id))
+        .toSet();
+    if (childrenToRebase.isEmpty) return;
+
+    final childRows = <Map<String, Object?>>[];
+    final prizeRows = <Map<String, Object?>>[];
+    final stateRows = <Map<String, Object?>>[];
+    final markRows = <Map<String, Object?>>[];
+    for (final childId in childrenToRebase) {
+      final children = await database.getAll(
+        'SELECT * FROM children WHERE id = ?',
+        [childId],
+      );
+      if (children.isNotEmpty) {
+        childRows.add(<String, Object?>{
+          ...children.first,
+          'family_id': familyId,
+        });
+      }
+      for (final row in await database.getAll(
+        'SELECT * FROM prizes WHERE child_id = ?',
+        [childId],
+      )) {
+        prizeRows.add(Map<String, Object?>.from(row));
+      }
+      for (final row in await database.getAll(
+        'SELECT * FROM chart_state WHERE child_id = ?',
+        [childId],
+      )) {
+        stateRows.add(Map<String, Object?>.from(row));
+      }
+      for (final row in await database.getAll(
+        'SELECT * FROM x_marks WHERE child_id = ?',
+        [childId],
+      )) {
+        markRows.add(Map<String, Object?>.from(row));
+      }
+    }
+
+    await database.writeTransaction((tx) async {
+      for (final row in childRows) {
+        await _deleteAndReinsertRow(tx, 'children', row);
+      }
+      for (final row in prizeRows) {
+        await _deleteAndReinsertRow(tx, 'prizes', row);
+      }
+      for (final row in stateRows) {
+        await _deleteAndReinsertRow(tx, 'chart_state', row);
+      }
+      for (final row in markRows) {
+        await _deleteAndReinsertRow(tx, 'x_marks', row);
+      }
     });
+  }
+
+  static const Set<String> _childDependentTables = {
+    'prizes',
+    'chart_state',
+    'x_marks',
+  };
+
+  Future<void> _deleteAndReinsertRow(
+    SqliteWriteContext tx,
+    String table,
+    Map<String, Object?> row,
+  ) async {
+    final id = row['id'];
+    if (id == null) return;
+    final columns = row.keys.map((column) => '"$column"').join(', ');
+    final placeholders = List<String>.filled(row.length, '?').join(', ');
+    await tx.execute('DELETE FROM "$table" WHERE id = ?', [id]);
+    await tx.execute(
+      'INSERT INTO "$table" ($columns) VALUES ($placeholders)',
+      row.values.toList(growable: false),
+    );
   }
 
   Future<void> _connect() async {
@@ -368,22 +500,45 @@ class PowerSyncService {
         'Connecting to PowerSync endpoint ${config.powersyncUrl}...',
         name: 'MercyChart.PowerSync',
       );
-      await database.connect(
-        connector: ConnectRequest(
-          endpoint: config.powersyncUrl,
-          authenticator: authenticator,
-          uploader: uploader,
-        ),
+      final request = ConnectRequest(
+        endpoint: config.powersyncUrl,
+        authenticator: authenticator,
+        uploader: uploader,
       );
-    } on Object catch (error) {
+      final connectOverride = _connectOverride;
+      if (connectOverride != null) {
+        await connectOverride(request);
+      } else {
+        await database.connect(connector: request);
+      }
+      _connectFailed = false;
+      _connectRetryAttempt = 0;
+      _connectRetryTimer?.cancel();
+      _connectRetryTimer = null;
+    } on Object catch (error, stackTrace) {
+      _connectFailed = true;
       developer.log(
-        'PowerSync connect failed; staying offline: $error',
+        'PowerSync connect failed; staying offline and retrying: $error',
         name: 'MercyChart.PowerSync',
+        error: error,
+        stackTrace: stackTrace,
       );
+      _scheduleConnectRetry();
     } finally {
       _connecting = false;
       await _refreshSyncIndicator();
     }
+  }
+
+  void _scheduleConnectRetry() {
+    if (_disposed || !_signedIn) return;
+    _connectRetryTimer?.cancel();
+    final delaySeconds = min(5 * (1 << min(_connectRetryAttempt, 3)), 60);
+    _connectRetryAttempt++;
+    _connectRetryTimer = Timer(Duration(seconds: delaySeconds), () {
+      if (_disposed || !_signedIn) return;
+      unawaited(_connect());
+    });
   }
 
   /// Disconnects and clears account data when the parent signs out.
@@ -416,6 +571,10 @@ class PowerSyncService {
     _currentUserId = null;
     _signedInFamilyId = null;
     _authenticator = null;
+    _connectFailed = false;
+    _connectRetryAttempt = 0;
+    _connectRetryTimer?.cancel();
+    _connectRetryTimer = null;
     await database.disconnectAndClear();
     _lastSyncStatus = null;
     _pendingChanges = 0;
@@ -467,6 +626,10 @@ class PowerSyncService {
   void _computeIndicator() {
     if (!_signedIn) {
       _indicator = const SyncIndicatorState.offline();
+      return;
+    }
+    if (_connectFailed) {
+      _indicator = const SyncIndicatorState.unavailable();
       return;
     }
     final status = _lastSyncStatus;
@@ -1868,7 +2031,12 @@ class PowerSyncService {
     bool force = false,
   }) async {
     final resolvedFamilyId = familyId ?? _resolveActiveFamilyId(storage);
-    final data = await _readChartData(resolvedFamilyId);
+    final familyToRead = await _resolveChartHydrateFamily(resolvedFamilyId);
+    final data = await _readChartData(familyToRead);
+    if (familyId == null &&
+        resolvedFamilyId != _resolveActiveFamilyId(storage)) {
+      return false;
+    }
     if (data == null) {
       if (!force && !storage.isPowerSyncSourceOfTruth) return false;
       final unchanged =
@@ -1883,8 +2051,8 @@ class PowerSyncService {
           'activeChildId': null,
           'xMarkHistory': const [],
         });
-        _knownChildIdsByFamily[resolvedFamilyId] = {};
-        _knownMarkKeysByFamily[resolvedFamilyId] = {};
+        _knownChildIdsByFamily[familyToRead] = {};
+        _knownMarkKeysByFamily[familyToRead] = {};
       } finally {
         _applyingRemoteData = false;
       }
@@ -1900,6 +2068,13 @@ class PowerSyncService {
         storage.loadActiveChildId() == data.activeChildId;
     if (unchanged) return false;
 
+    if (currentProfiles.isEmpty && data.profiles.isNotEmpty) {
+      developer.log(
+        'PowerSync chart hydration loaded ${data.profiles.length} profiles.',
+        name: 'MercyChart.PowerSync',
+      );
+    }
+
     _applyingRemoteData = true;
     try {
       await storage.applyCloudSnapshotToLocal({
@@ -1912,7 +2087,7 @@ class PowerSyncService {
             .toList(growable: false),
       });
 
-      _knownChildIdsByFamily[resolvedFamilyId] = data.profiles
+      _knownChildIdsByFamily[familyToRead] = data.profiles
           .map((profile) => profile.id)
           .toSet();
       for (final profile in data.profiles) {
@@ -1920,7 +2095,7 @@ class PowerSyncService {
             .map((prize) => prize.id)
             .toSet();
       }
-      _knownMarkKeysByFamily[resolvedFamilyId] = {
+      _knownMarkKeysByFamily[familyToRead] = {
         ...data.history.map((mark) => _markKey(mark.childId, mark.timestamp)),
         for (final profile in data.profiles)
           ...profile.xMarks.map(
@@ -1931,6 +2106,17 @@ class PowerSyncService {
       _applyingRemoteData = false;
     }
     return true;
+  }
+
+  Future<bool> hydrateSignedInChartCache(StorageService storage) async {
+    final familyId = _signedInFamilyId;
+    if (familyId == null || familyId.isEmpty) return false;
+    if (await _readChartData(familyId) == null) return false;
+    return hydrateChartCacheFromPowerSync(
+      storage,
+      familyId: familyId,
+      force: true,
+    );
   }
 
   /// Loads PowerSync family, member, and invite rows into the in-memory
@@ -2054,12 +2240,43 @@ class PowerSyncService {
     return true;
   }
 
+  Future<String> _resolveChartHydrateFamily(String activeFamilyId) async {
+    final signedInFamilyId = _signedInFamilyId;
+    if (signedInFamilyId == null ||
+        signedInFamilyId.isEmpty ||
+        signedInFamilyId == activeFamilyId) {
+      return activeFamilyId;
+    }
+    final activeHasChildren = await _readChartData(activeFamilyId) != null;
+    if (activeHasChildren) {
+      return activeFamilyId;
+    }
+    final signedInHasChildren = await _readChartData(signedInFamilyId) != null;
+    return signedInHasChildren ? signedInFamilyId : activeFamilyId;
+  }
+
   Future<_PowerSyncChartData?> _readChartData(String familyId) async {
     final childRows = await database.getAll(
       'SELECT * FROM children WHERE family_id = ? ORDER BY created_at ASC',
       [familyId],
     );
-    if (childRows.isEmpty) return null;
+    if (childRows.isEmpty) {
+      final counts = await database.getAll(
+        'SELECT COUNT(*) AS child_count FROM children',
+      );
+      final localChildCount = counts.isEmpty
+          ? 0
+          : (counts.first['child_count'] as num?)?.toInt() ?? 0;
+      final diagnostic =
+          'PowerSync chart hydration found no children for the active family; '
+          'local child rows: $localChildCount.';
+      if (_lastChartHydrationDiagnostic != diagnostic) {
+        developer.log(diagnostic, name: 'MercyChart.PowerSync');
+        _lastChartHydrationDiagnostic = diagnostic;
+      }
+      return null;
+    }
+    _lastChartHydrationDiagnostic = null;
 
     final profiles = <ChildProfile>[];
     final history = <XMark>[];

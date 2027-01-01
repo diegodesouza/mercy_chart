@@ -421,14 +421,21 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
         ),
       );
     } else {
-      await controller.addChild(
+      final profile = await controller.addChild(
         name: _childNameController.text.trim(),
         avatarEmoji: _avatarEmoji,
         avatarColorValue: _avatarColorValue,
         prizes: normalizedPrizes,
         resetFrequency: _resetFrequency,
       );
+      // Select the newly created child so it's visible on the chart screen
+      if (mounted) {
+        await controller.selectChild(profile.id);
+      }
     }
+
+    // Trigger a state refresh to ensure UI updates with the changes
+    setState(() {});
 
     if (mounted) {
       Navigator.of(context).pop();

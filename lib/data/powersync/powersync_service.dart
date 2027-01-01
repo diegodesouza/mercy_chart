@@ -138,6 +138,15 @@ class PowerSyncService {
   bool _applyingRemoteData = false;
   bool _disposed = false;
   Future<void>? _signedOutCleanup;
+  int _chartWriteEpoch = 0;
+
+  /// Queues a write behind the legacy mirror so direct chart transactions and
+  /// mirror snapshots cannot interleave and delete freshly created rows.
+  Future<T> _enqueueExclusive<T>(Future<T> Function() action) {
+    final result = _mirrorQueue.catchError((_) {}).then((_) => action());
+    _mirrorQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
 
   // ---------------------------------------------------------------------------
   // Construction / lifecycle
@@ -1027,27 +1036,34 @@ class PowerSyncService {
       throw StateError('A signed-in family is required to create a child.');
     }
 
-    await database.writeTransaction((tx) async {
-      await _upsertChildProfile(tx, profile, familyId: familyId);
-      for (final mark in profile.xMarks) {
-        if (mark.childId == profile.id) {
-          await _upsertMark(tx, mark, createdBy: userId);
-        }
+    await _enqueueExclusive(() async {
+      _chartWriteEpoch++;
+      try {
+        await database.writeTransaction((tx) async {
+          await _upsertChildProfile(tx, profile, familyId: familyId);
+          for (final mark in profile.xMarks) {
+            if (mark.childId == profile.id) {
+              await _upsertMark(tx, mark, createdBy: userId);
+            }
+          }
+          await _putLocalPreference(tx, 'active_child_id', profile.id);
+        });
+      } finally {
+        _chartWriteEpoch++;
       }
-      await _putLocalPreference(tx, 'active_child_id', profile.id);
-    });
 
-    _knownChildIdsByFamily.putIfAbsent(familyId, () => {}).add(profile.id);
-    _knownPrizeIdsByChild[profile.id] = profile.prizes
-        .map((prize) => prize.id)
-        .toSet();
-    _knownMarkKeysByFamily
-        .putIfAbsent(familyId, () => {})
-        .addAll(
-          profile.xMarks
-              .where((mark) => mark.childId == profile.id)
-              .map((mark) => _markKey(mark.childId, mark.timestamp)),
-        );
+      _knownChildIdsByFamily.putIfAbsent(familyId, () => {}).add(profile.id);
+      _knownPrizeIdsByChild[profile.id] = profile.prizes
+          .map((prize) => prize.id)
+          .toSet();
+      _knownMarkKeysByFamily
+          .putIfAbsent(familyId, () => {})
+          .addAll(
+            profile.xMarks
+                .where((mark) => mark.childId == profile.id)
+                .map((mark) => _markKey(mark.childId, mark.timestamp)),
+          );
+    });
     _scheduleSyncStateRefresh();
   }
 
@@ -1064,62 +1080,69 @@ class PowerSyncService {
     final now = (timestamp ?? DateTime.now()).toUtc();
     final ts = now.toIso8601String();
     final normalizedNote = XMark.normalizeNote(note);
-    final placed = await database.writeTransaction((tx) async {
-      final child = await tx.getAll(
-        'SELECT id, total_xs_placed FROM children WHERE id = ?',
-        [childId],
-      );
-      if (child.isEmpty) return false;
+    final placed = await _enqueueExclusive(() async {
+      _chartWriteEpoch++;
+      try {
+        return await database.writeTransaction((tx) async {
+          final child = await tx.getAll(
+            'SELECT id, total_xs_placed FROM children WHERE id = ?',
+            [childId],
+          );
+          if (child.isEmpty) return false;
 
-      var state = await tx.getAll(
-        'SELECT x_count FROM chart_state WHERE child_id = ?',
-        [childId],
-      );
-      if (state.isEmpty) {
-        await tx.execute(
-          'INSERT INTO chart_state('
-          'id, child_id, x_count, last_reset_at, reset_mode'
-          ') VALUES (?, ?, 0, ?, ?)',
-          [_uuid.v4(), childId, ts, ResetFrequency.daily.name],
-        );
-        state = await tx.getAll(
-          'SELECT x_count FROM chart_state WHERE child_id = ?',
-          [childId],
-        );
+          var state = await tx.getAll(
+            'SELECT x_count FROM chart_state WHERE child_id = ?',
+            [childId],
+          );
+          if (state.isEmpty) {
+            await tx.execute(
+              'INSERT INTO chart_state('
+              'id, child_id, x_count, last_reset_at, reset_mode'
+              ') VALUES (?, ?, 0, ?, ?)',
+              [_uuid.v4(), childId, ts, ResetFrequency.daily.name],
+            );
+            state = await tx.getAll(
+              'SELECT x_count FROM chart_state WHERE child_id = ?',
+              [childId],
+            );
+          }
+
+          final xCount = (state.first['x_count'] as num?)?.toInt() ?? 0;
+          if (xCount >= ChildProfile.maxXs) return false;
+
+          await tx.execute(
+            'INSERT INTO x_marks('
+            'id, child_id, "timestamp", note, created_by, created_at, '
+            'prize_id, prize_name, prize_emoji, prize_awarded'
+            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+              _uuid.v4(),
+              childId,
+              ts,
+              normalizedNote,
+              createdBy,
+              ts,
+              prizeId,
+              prizeName,
+              prizeEmoji,
+              null,
+            ],
+          );
+          await tx.execute(
+            'UPDATE chart_state SET x_count = x_count + 1 '
+            'WHERE child_id = ? AND x_count < ?',
+            [childId, ChildProfile.maxXs],
+          );
+          await tx.execute(
+            'UPDATE children SET total_xs_placed = total_xs_placed + 1 '
+            'WHERE id = ?',
+            [childId],
+          );
+          return true;
+        });
+      } finally {
+        _chartWriteEpoch++;
       }
-
-      final xCount = (state.first['x_count'] as num?)?.toInt() ?? 0;
-      if (xCount >= ChildProfile.maxXs) return false;
-
-      await tx.execute(
-        'INSERT INTO x_marks('
-        'id, child_id, "timestamp", note, created_by, created_at, prize_id, '
-        'prize_name, prize_emoji, prize_awarded'
-        ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-        [
-          _uuid.v4(),
-          childId,
-          ts,
-          normalizedNote,
-          createdBy,
-          ts,
-          prizeId,
-          prizeName,
-          prizeEmoji,
-          null,
-        ],
-      );
-      await tx.execute(
-        'UPDATE chart_state SET x_count = x_count + 1 '
-        'WHERE child_id = ? AND x_count < ?',
-        [childId, ChildProfile.maxXs],
-      );
-      await tx.execute(
-        'UPDATE children SET total_xs_placed = total_xs_placed + 1 '
-        'WHERE id = ?',
-        [childId],
-      );
-      return true;
     });
     _scheduleSyncStateRefresh();
     return placed;
@@ -1128,22 +1151,29 @@ class PowerSyncService {
   /// Resets a child's current chart to zero X marks.
   Future<bool> resetChart(String childId, {DateTime? timestamp}) async {
     final ts = (timestamp ?? DateTime.now()).toUtc().toIso8601String();
-    final reset = await database.writeTransaction((tx) async {
-      final state = await tx.getAll(
-        'SELECT child_id FROM chart_state WHERE child_id = ?',
-        [childId],
-      );
-      if (state.isEmpty) return false;
-      await tx.execute(
-        'UPDATE chart_state SET x_count = 0, last_reset_at = ? '
-        'WHERE child_id = ?',
-        [ts, childId],
-      );
-      await tx.execute(
-        'UPDATE children SET prize_claimed_this_cycle = 0 WHERE id = ?',
-        [childId],
-      );
-      return true;
+    final reset = await _enqueueExclusive(() async {
+      _chartWriteEpoch++;
+      try {
+        return await database.writeTransaction((tx) async {
+          final state = await tx.getAll(
+            'SELECT child_id FROM chart_state WHERE child_id = ?',
+            [childId],
+          );
+          if (state.isEmpty) return false;
+          await tx.execute(
+            'UPDATE chart_state SET x_count = 0, last_reset_at = ? '
+            'WHERE child_id = ?',
+            [ts, childId],
+          );
+          await tx.execute(
+            'UPDATE children SET prize_claimed_this_cycle = 0 WHERE id = ?',
+            [childId],
+          );
+          return true;
+        });
+      } finally {
+        _chartWriteEpoch++;
+      }
     });
     _scheduleSyncStateRefresh();
     return reset;
@@ -1513,7 +1543,7 @@ class PowerSyncService {
     StorageService storage,
   ) {
     if (_applyingRemoteData) return Future<void>.value();
-    _mirrorQueue = _mirrorQueue.catchError((_) {}).then((_) async {
+    return _enqueueExclusive(() async {
       if (_mirroring || _disposed) return;
       _mirroring = true;
       try {
@@ -1555,17 +1585,20 @@ class PowerSyncService {
         _scheduleSyncStateRefresh();
       }
     });
-    return _mirrorQueue;
   }
 
   Future<void> _mirrorChartData(StorageService storage) async {
     final familyId = _resolveActiveFamilyId(storage);
+    final revision = storage.chartDataRevision;
     final profiles = storage.loadProfiles();
     final history = storage.loadXMarkHistory();
     final activeChildId = storage.loadActiveChildId();
     final ownerId = storage.loadCurrentUserId() ?? '';
 
     await database.writeTransaction((tx) async {
+      // A newer local write is already queued behind this mirror; skip the
+      // stale snapshot instead of deleting rows it does not know about.
+      if (storage.chartDataRevision != revision) return;
       if (familyId != localOfflineFamilyId) {
         await tx.execute(
           'UPDATE children SET family_id = ? WHERE family_id = ?',
@@ -1622,6 +1655,7 @@ class PowerSyncService {
         }
       }
       _knownMarkKeysByFamily[familyId] = desiredMarkKeys;
+      if (storage.chartDataRevision != revision) return;
 
       for (final childId in previousKnownChildren) {
         if (!childIds.contains(childId)) {
@@ -2032,11 +2066,17 @@ class PowerSyncService {
   }) async {
     final resolvedFamilyId = familyId ?? _resolveActiveFamilyId(storage);
     final familyToRead = await _resolveChartHydrateFamily(resolvedFamilyId);
+    // Capture the cache revision before reading SQLite. A local chart write
+    // can commit while this read is in flight; applying the older snapshot
+    // afterwards would wipe the newer child/history data.
+    final expectedRevision = storage.chartDataRevision;
+    final expectedWriteEpoch = _chartWriteEpoch;
     final data = await _readChartData(familyToRead);
     if (familyId == null &&
         resolvedFamilyId != _resolveActiveFamilyId(storage)) {
       return false;
     }
+    if (_chartWriteEpoch != expectedWriteEpoch) return false;
     if (data == null) {
       if (!force && !storage.isPowerSyncSourceOfTruth) return false;
       final unchanged =
@@ -2046,11 +2086,13 @@ class PowerSyncService {
       if (unchanged) return false;
       _applyingRemoteData = true;
       try {
-        await storage.applyCloudSnapshotToLocal({
+        if (_chartWriteEpoch != expectedWriteEpoch) return false;
+        final applied = await storage.applyCloudSnapshotToLocal({
           'profiles': const [],
           'activeChildId': null,
           'xMarkHistory': const [],
-        });
+        }, expectedRevision: expectedRevision);
+        if (!applied) return false;
         _knownChildIdsByFamily[familyToRead] = {};
         _knownMarkKeysByFamily[familyToRead] = {};
       } finally {
@@ -2077,7 +2119,8 @@ class PowerSyncService {
 
     _applyingRemoteData = true;
     try {
-      await storage.applyCloudSnapshotToLocal({
+      if (_chartWriteEpoch != expectedWriteEpoch) return false;
+      final applied = await storage.applyCloudSnapshotToLocal({
         'profiles': data.profiles
             .map((profile) => profile.toJson())
             .toList(growable: false),
@@ -2085,7 +2128,8 @@ class PowerSyncService {
         'xMarkHistory': data.history
             .map((mark) => mark.toJson())
             .toList(growable: false),
-      });
+      }, expectedRevision: expectedRevision);
+      if (!applied) return false;
 
       _knownChildIdsByFamily[familyToRead] = data.profiles
           .map((profile) => profile.id)

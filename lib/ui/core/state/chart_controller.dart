@@ -266,12 +266,23 @@ class ChartController extends Notifier<AppChartState> {
       lastResetAt: _repository.now(),
     );
 
-    final updated = [...state.profiles, profile];
     final powerSync = ref.read(powerSyncServiceProvider);
+    List<ChildProfile> baseProfiles;
     if (powerSync != null) {
       await powerSync.createChild(profile);
+      final storage = ref.read(storageServiceProvider);
+      await powerSync.hydrateSignedInChartCache(storage);
+      baseProfiles = storage.loadProfiles();
+    } else {
+      baseProfiles = state.profiles;
     }
 
+    // Re-read after the async write: a watcher reload may have updated
+    // profiles while createChild was in flight.
+    final updated = [
+      ...baseProfiles.where((candidate) => candidate.id != profile.id),
+      profile,
+    ];
     state = state.copyWith(
       profiles: updated,
       activeChildId: profile.id,

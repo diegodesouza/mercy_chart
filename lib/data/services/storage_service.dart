@@ -77,6 +77,7 @@ class StorageService {
   final SharedPreferences _prefs;
   StorageChangeListener? _changeListener;
   bool _powerSyncIsSourceOfTruth = false;
+  int _chartDataRevision = 0;
   List<ChildProfile>? _profilesCache;
   List<XMark>? _historyCache;
   String? _activeChildIdCache;
@@ -93,6 +94,13 @@ class StorageService {
   }
 
   bool get isPowerSyncSourceOfTruth => _powerSyncIsSourceOfTruth;
+
+  /// Monotonic revision for the in-memory chart cache.
+  ///
+  /// PowerSync hydration snapshots this before reading SQLite so a stale
+  /// snapshot cannot overwrite chart data written locally while it was in
+  /// flight.
+  int get chartDataRevision => _chartDataRevision;
 
   /// Stops reading or writing durable legacy copies of synced app data.
   ///
@@ -126,6 +134,7 @@ class StorageService {
     _familyInvitesCache = const [];
     _cloudSnapshotsCache = const {};
     _pendingFamilyChangesCache = const [];
+    _chartDataRevision++;
   }
 
   /// Removes the old duplicated entity snapshots after PowerSync hydration.
@@ -157,6 +166,11 @@ class StorageService {
     }
   }
 
+  static bool _affectsChartCache(StorageChangeKind kind) =>
+      kind == StorageChangeKind.profiles ||
+      kind == StorageChangeKind.xMarkHistory ||
+      kind == StorageChangeKind.activeChildId;
+
   Future<bool> _savePowerSyncValue<T>({
     required StorageChangeKind kind,
     required T previous,
@@ -164,6 +178,9 @@ class StorageService {
     required void Function(T value) updateCache,
   }) async {
     updateCache(next);
+    if (_affectsChartCache(kind)) {
+      _chartDataRevision++;
+    }
     try {
       return await _afterWrite(true, kind);
     } on Object {
@@ -277,6 +294,7 @@ class StorageService {
     final encoded = jsonEncode(
       profiles.map((profile) => profile.toJson()).toList(growable: false),
     );
+    _chartDataRevision++;
     final ok = await _prefs.setString(_profilesKey, encoded);
     return _afterWrite(ok, StorageChangeKind.profiles);
   }
@@ -301,6 +319,7 @@ class StorageService {
         updateCache: (value) => _activeChildIdCache = value,
       );
     }
+    _chartDataRevision++;
     final ok = id == null
         ? await _prefs.remove(_activeChildIdKey)
         : await _prefs.setString(_activeChildIdKey, id);
@@ -390,6 +409,7 @@ class StorageService {
     final encoded = jsonEncode(
       history.map((mark) => mark.toJson()).toList(growable: false),
     );
+    _chartDataRevision++;
     final ok = await _prefs.setString(_xMarkHistoryKey, encoded);
     return _afterWrite(ok, StorageChangeKind.xMarkHistory);
   }
@@ -744,20 +764,69 @@ class StorageService {
   ///
   /// Family-scoped data (children, charts, prizes, history) is applied while
   /// device-local preferences such as the parental PIN are left untouched.
-  Future<void> applyCloudSnapshotToLocal(Map<String, dynamic> snapshot) async {
-    final rawProfiles = snapshot['profiles'];
-    if (rawProfiles is List) {
-      final profiles = <ChildProfile>[];
-      for (final entry in rawProfiles) {
-        if (entry is Map<String, dynamic>) {
-          try {
-            profiles.add(ChildProfile.fromJson(entry));
-          } on Object {
-            // Skip corrupted profile entry.
-          }
+  List<ChildProfile> _profilesFromSnapshot(Object? rawProfiles) {
+    final profiles = <ChildProfile>[];
+    if (rawProfiles is! List) return profiles;
+    for (final entry in rawProfiles) {
+      if (entry is Map<String, dynamic>) {
+        try {
+          profiles.add(ChildProfile.fromJson(entry));
+        } on Object {
+          // Skip corrupted profile entry.
         }
       }
-      await saveProfiles(profiles);
+    }
+    return profiles;
+  }
+
+  List<XMark> _historyFromSnapshot(Object? rawHistory) {
+    final history = <XMark>[];
+    if (rawHistory is! List) return history;
+    for (final entry in rawHistory) {
+      if (entry is Map<String, dynamic>) {
+        try {
+          history.add(XMark.fromJson(entry));
+        } on Object {
+          // Skip corrupted history entry.
+        }
+      }
+    }
+    return history;
+  }
+
+  Future<bool> applyCloudSnapshotToLocal(
+    Map<String, dynamic> snapshot, {
+    int? expectedRevision,
+  }) async {
+    if (expectedRevision != null && _chartDataRevision != expectedRevision) {
+      return false;
+    }
+    if (_powerSyncIsSourceOfTruth) {
+      // Apply the whole snapshot synchronously so concurrent local writes
+      // cannot interleave between profiles, active child, and history.
+      final rawProfiles = snapshot['profiles'];
+      final rawHistory = snapshot['xMarkHistory'];
+      _profilesCache = List<ChildProfile>.unmodifiable(
+        rawProfiles is List
+            ? _profilesFromSnapshot(rawProfiles)
+            : (_profilesCache ?? const []),
+      );
+      final activeChildId = snapshot['activeChildId'];
+      _activeChildIdCache = activeChildId is String && activeChildId.isNotEmpty
+          ? activeChildId
+          : null;
+      _historyCache = List<XMark>.unmodifiable(
+        rawHistory is List
+            ? _historyFromSnapshot(rawHistory)
+            : (_historyCache ?? const []),
+      );
+      _chartDataRevision++;
+      return true;
+    }
+
+    final rawProfiles = snapshot['profiles'];
+    if (rawProfiles is List) {
+      await saveProfiles(_profilesFromSnapshot(rawProfiles));
     }
     final activeChildId = snapshot['activeChildId'];
     if (activeChildId is String && activeChildId.isNotEmpty) {
@@ -767,18 +836,9 @@ class StorageService {
     }
     final rawHistory = snapshot['xMarkHistory'];
     if (rawHistory is List) {
-      final history = <XMark>[];
-      for (final entry in rawHistory) {
-        if (entry is Map<String, dynamic>) {
-          try {
-            history.add(XMark.fromJson(entry));
-          } on Object {
-            // Skip corrupted history entry.
-          }
-        }
-      }
-      await saveXMarkHistory(history);
+      await saveXMarkHistory(_historyFromSnapshot(rawHistory));
     }
+    return true;
   }
 
   /// Whether local storage currently contains offline data worth syncing.

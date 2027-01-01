@@ -14,7 +14,9 @@ final RegExp _uuidPattern = RegExp(
 
 class _FakeRemoteAuth implements RemoteAuthGateway {
   RemoteAuthSession? activeSession;
+  List<Family> ownedFamilies = [];
   bool signOutCalled = false;
+  bool anonymousSession = false;
 
   @override
   RemoteAuthSession? get currentSession => activeSession;
@@ -29,6 +31,7 @@ class _FakeRemoteAuth implements RemoteAuthGateway {
       email: email,
       accessToken: 'sb-signup-token',
       expiresAt: DateTime.utc(2027, 1, 1),
+      isAnonymous: anonymousSession,
     );
     return activeSession!;
   }
@@ -60,6 +63,9 @@ class _FakeRemoteAuth implements RemoteAuthGateway {
     );
     return activeSession!;
   }
+
+  @override
+  Future<List<Family>> getOwnedFamilies(String userId) async => ownedFamilies;
 
   @override
   Future<void> signOut() async {
@@ -125,6 +131,142 @@ void main() {
         await auth.signOut();
         expect(remote.signOutCalled, isTrue);
         expect(auth.loadStoredSession(), isNull);
+      },
+    );
+
+    test('rejects anonymous remote sessions', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final remote = _FakeRemoteAuth()..anonymousSession = true;
+      final auth = AuthService(storageService: storage, remoteAuth: remote);
+
+      await expectLater(
+        auth.signUp('parent@example.com', 'password123'),
+        throwsA(
+          isA<AuthException>().having(
+            (error) => error.message,
+            'message',
+            contains('parent account'),
+          ),
+        ),
+      );
+      expect(storage.loadAuthUsers(), isEmpty);
+      expect(storage.loadFamilies(), isEmpty);
+    });
+
+    test(
+      'restores a missing owner membership on a returning sign-in',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final storage = StorageService(prefs);
+        final remote = _FakeRemoteAuth();
+        final auth = AuthService(
+          storageService: storage,
+          clock: () => DateTime.utc(2026, 12, 28, 12),
+          remoteAuth: remote,
+        );
+
+        final firstSession = await auth.signUp(
+          'parent@example.com',
+          'password123',
+        );
+        await storage.saveFamilyMembers([]);
+
+        final returnedSession = await auth.signIn(
+          'parent@example.com',
+          'password123',
+        );
+
+        expect(returnedSession.family.id, firstSession.family.id);
+        final members = storage.loadFamilyMembers();
+        expect(members, hasLength(1));
+        expect(members.single.familyId, firstSession.family.id);
+        expect(members.single.userId, firstSession.user.id);
+        expect(members.single.isOwner, isTrue);
+      },
+    );
+
+    test('adopts the Supabase owner family ID when local IDs differ', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final remote = _FakeRemoteAuth();
+      final auth = AuthService(
+        storageService: storage,
+        clock: () => DateTime.utc(2026, 12, 28, 12),
+        remoteAuth: remote,
+      );
+
+      final localSession = await auth.signUp(
+        'parent@example.com',
+        'password123',
+      );
+      final remoteFamily = Family(
+        id: '33333333-3333-4333-8333-333333333333',
+        ownerUserId: localSession.user.id,
+        name: 'Cloud Family',
+        createdAt: DateTime.utc(2026, 12, 28),
+      );
+      remote.ownedFamilies = [remoteFamily];
+
+      final returnedSession = await auth.signIn(
+        'parent@example.com',
+        'password123',
+      );
+
+      expect(returnedSession.family.id, remoteFamily.id);
+      expect(returnedSession.user.familyId, remoteFamily.id);
+      expect(
+        storage.loadFamilies().where((family) => family.id == remoteFamily.id),
+        hasLength(1),
+      );
+      expect(
+        storage.loadFamilies().any(
+          (family) => family.id == localSession.family.id,
+        ),
+        isFalse,
+      );
+      expect(storage.loadFamilyMembers(), hasLength(1));
+      expect(storage.loadFamilyMembers().single.familyId, remoteFamily.id);
+      expect(
+        storage.loadPlaceholderFamilyIds(),
+        isNot(contains(remoteFamily.id)),
+      );
+    });
+
+    test(
+      'reconciles a restored session to the Supabase owner family ID',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final storage = StorageService(prefs);
+        final remote = _FakeRemoteAuth();
+        final auth = AuthService(
+          storageService: storage,
+          clock: () => DateTime.utc(2026, 12, 28, 12),
+          remoteAuth: remote,
+        );
+
+        final localSession = await auth.signUp(
+          'parent@example.com',
+          'password123',
+        );
+        final remoteFamily = Family(
+          id: '44444444-4444-4444-8444-444444444444',
+          ownerUserId: localSession.user.id,
+          name: 'Cloud Family',
+          createdAt: DateTime.utc(2026, 12, 28),
+        );
+        remote.ownedFamilies = [remoteFamily];
+
+        final restoredSession = await auth.ensureOwnerMembership(localSession);
+
+        expect(restoredSession.family.id, remoteFamily.id);
+        expect(restoredSession.user.familyId, remoteFamily.id);
+        expect(storage.loadFamilyMembers().single.familyId, remoteFamily.id);
+        expect(storage.loadAuthUsers().single.familyId, remoteFamily.id);
       },
     );
   });

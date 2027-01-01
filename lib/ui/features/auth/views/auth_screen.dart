@@ -4,8 +4,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../../../domain/services/auth_service.dart';
 import '../../../core/state/auth_controller.dart';
 import '../../chart/views/chart_screen.dart';
-import '../../family/views/invite_accept_screen.dart';
-import '../../setup/views/setup_screen.dart';
 
 /// Parent account screen supporting email/password registration & sign-in and
 /// Google / Apple OAuth sign-in.
@@ -80,9 +78,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         ),
                         const SizedBox(height: 16),
                         Text(
-                          _isSignUp
-                              ? 'Create your parent account'
-                              : 'Welcome back',
+                          'Welcome to Mercy Chart',
                           style: theme.textTheme.headlineSmall?.copyWith(
                             fontWeight: FontWeight.w800,
                           ),
@@ -90,9 +86,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                         ),
                         const SizedBox(height: 6),
                         Text(
-                          _isSignUp
-                              ? 'Keep your family chart synced and protected.'
-                              : 'Sign in to access your family chart.',
+                          'A calm, positive way to encourage good choices.',
                           style: theme.textTheme.bodyMedium?.copyWith(
                             color: colorScheme.onSurfaceVariant,
                           ),
@@ -274,12 +268,6 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
                           icon: const Icon(Icons.apple_rounded),
                           label: const Text('Continue with Apple'),
                         ),
-                        const SizedBox(height: 18),
-                        TextButton(
-                          key: const ValueKey('auth_offline_link'),
-                          onPressed: _busy ? null : _useOfflineMode,
-                          child: const Text('Use offline mode'),
-                        ),
                       ],
                     ),
                   ),
@@ -310,7 +298,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       if (!mounted) {
         return;
       }
-      _finishAuth(session, forceSetup: _isSignUp);
+      _finishAuth(session);
     } on AuthException catch (error) {
       if (mounted) {
         setState(() => _errorMessage = error.message);
@@ -339,7 +327,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
       if (!mounted) {
         return;
       }
-      _finishAuth(session, forceSetup: session.isNewAccount);
+      _finishAuth(session);
     } on AuthException catch (error) {
       if (mounted) {
         setState(() => _errorMessage = error.message);
@@ -355,18 +343,7 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     }
   }
 
-  void _useOfflineMode() {
-    final navigator = Navigator.of(context);
-    if (navigator.canPop()) {
-      navigator.pop();
-      return;
-    }
-    navigator.pushReplacement(
-      MaterialPageRoute<void>(builder: (_) => const ChartScreen()),
-    );
-  }
-
-  void _finishAuth(AuthSession session, {required bool forceSetup}) {
+  void _finishAuth(AuthSession session) {
     final navigator = Navigator.of(context);
     if (session.uploadedLocalData) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -375,17 +352,8 @@ class _AuthScreenState extends ConsumerState<AuthScreen> {
     }
     final inviteCode = widget.pendingInviteCode;
     if (inviteCode != null && inviteCode.isNotEmpty) {
-      navigator.pushReplacement(
-        MaterialPageRoute<void>(
-          builder: (_) => InviteAcceptScreen(initialCode: inviteCode),
-        ),
-      );
-      return;
-    }
-    if (forceSetup || session.isNewAccount) {
-      navigator.pushReplacement(
-        MaterialPageRoute<void>(builder: (_) => const SetupScreen()),
-      );
+      // The root auth gate will switch to the invite screen after this session
+      // becomes active.
       return;
     }
     if (navigator.canPop()) {

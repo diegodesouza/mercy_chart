@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:mercy_chart/data/powersync/app_config.dart';
 import 'package:mercy_chart/data/powersync/backend_write_executor.dart';
 import 'package:mercy_chart/data/powersync/mutation_uploader.dart';
@@ -31,6 +32,7 @@ class _WriteCall {
     required this.table,
     required this.id,
     required this.idColumn,
+    this.onConflict,
     this.values,
   });
 
@@ -38,6 +40,7 @@ class _WriteCall {
   final String table;
   final String id;
   final String idColumn;
+  final String? onConflict;
   final Map<String, dynamic>? values;
 
   String get key => '$op $table';
@@ -70,7 +73,11 @@ class _RecordingWriter implements BackendWriteExecutor {
   }
 
   @override
-  Future<void> insert(String table, Map<String, dynamic> values) async {
+  Future<void> insert(
+    String table,
+    Map<String, dynamic> values, {
+    String? onConflict,
+  }) async {
     _maybeFail('insert', table);
     calls.add(
       _WriteCall(
@@ -78,6 +85,7 @@ class _RecordingWriter implements BackendWriteExecutor {
         table: table,
         id: (values['id'] ?? values['child_id'] ?? '').toString(),
         idColumn: 'id',
+        onConflict: onConflict,
         values: Map<String, dynamic>.from(values),
       ),
     );
@@ -360,19 +368,16 @@ void main() {
   });
 
   group('MC-042 PowerSync config and replication role', () {
-    test('sync-config has edition 3 and one family_data stream', () {
+    test('sync-config has edition 3 and account-scoped family streams', () {
       final yaml = File('powersync/sync-config.yaml').readAsStringSync();
       expect(yaml, contains('edition: 3'));
-      expect(yaml, contains('family_data:'));
-      expect(yaml, contains('auto_subscribe: true'));
+      expect(yaml, contains('families:'));
       expect(yaml, contains('auth.user_id()'));
-      final queryCount = RegExp(
-        r'^\s+- >-',
-        multiLine: true,
-      ).allMatches(yaml).length;
-      expect(queryCount, 7);
+      expect(yaml, contains("auth.parameter('is_anonymous') = false"));
+      expect(yaml, contains('family_members'));
       for (final table in syncedTableNames) {
-        expect(yaml, contains('SELECT * FROM $table'));
+        expect(yaml, contains('$table:\n    auto_subscribe: true'));
+        expect(yaml, contains('FROM $table'));
       }
     });
 
@@ -445,9 +450,14 @@ void main() {
             'name': 'Treat',
             'is_active': 0,
           }),
+          CrudEntry(5, UpdateType.put, 'family_members', 'member-1', 5, {
+            'family_id': 'family-1',
+            'user_id': 'user-1',
+            'role': 'owner',
+          }),
         ]);
 
-        expect(writer.calls, hasLength(4));
+        expect(writer.calls, hasLength(5));
         expect(writer.calls[0].op, 'insert');
         expect(writer.calls[0].table, 'children');
         expect(writer.calls[0].values?['id'], 'child-1');
@@ -460,6 +470,7 @@ void main() {
         expect(writer.calls[2].table, 'invites');
         expect(writer.calls[2].id, 'invite-1');
         expect(writer.calls[3].values?['is_active'], isFalse);
+        expect(writer.calls[4].onConflict, 'family_id,user_id');
       },
     );
 
@@ -490,17 +501,24 @@ void main() {
       expect(writer.calls.any((call) => call.table == 'chart_state'), isTrue);
     });
 
-    test('skips RLS denials and continues with remaining entries', () async {
+    test('keeps RLS-denied transactions queued for retry', () async {
+      final harness = await _openHarness();
+      addTearDown(harness.dispose);
+      await harness.database.execute(
+        'INSERT INTO children(id, family_id, name, created_at) '
+        'VALUES (?, ?, ?, ?)',
+        ['c1', 'f1', 'Maya', '2026-01-01T00:00:00.000Z'],
+      );
       final writer = _RecordingWriter()..failWithRls.add('insert children');
       final uploader = SupabaseMutationUploader(writer);
 
-      await uploader.uploadEntries([
-        CrudEntry(1, UpdateType.put, 'children', 'c1', 1, {'name': 'Maya'}),
-        CrudEntry(2, UpdateType.put, 'prizes', 'p1', 2, {'name': 'Treat'}),
-      ]);
+      await expectLater(
+        uploader.uploadQueuedChanges(harness.database),
+        throwsA(isA<PostgrestException>()),
+      );
 
-      expect(writer.calls, hasLength(1));
-      expect(writer.calls.single.table, 'prizes');
+      expect(writer.calls, isEmpty);
+      expect(await harness.service.pendingUploadCount(), greaterThan(0));
       expect(
         SupabaseMutationUploader.isRlsOrPermissionError(
           const PostgrestException(message: 'permission denied', code: '42501'),
@@ -595,7 +613,7 @@ void main() {
         expect(prizes.last.single['name'], 'Cake');
         expect(marks.last.single['note'], 'Listened first time');
 
-        // Offline mode still reads everything from local SQLite.
+        // A service without a live sync connection reads from local SQLite.
         final serviceOffline = await _openHarness();
         addTearDown(serviceOffline.dispose);
         await _seedFamily(serviceOffline);
@@ -637,7 +655,7 @@ void main() {
           ),
         ]);
         await storage.saveCurrentUserId(_ownerId);
-        await harness.service.applyPowerSyncDataToLegacy(storage);
+        await harness.service.hydrateChartCacheFromPowerSync(storage);
         final container = ProviderContainer(
           overrides: [
             storageServiceProvider.overrideWithValue(storage),
@@ -691,6 +709,43 @@ void main() {
         state = container.read(chartControllerProvider);
         expect(state.activeChild?.currentXCount, 0);
         expect(state.xMarkHistory, hasLength(2));
+      },
+    );
+
+    test(
+      'ChartController hydrates rows already present in PowerSync on build',
+      () async {
+        final harness = await _openHarness();
+        addTearDown(harness.dispose);
+        await _seedFamily(harness);
+        await _clearCrudQueue(harness.database);
+        final storage = await _memoryStorage();
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: _ownerId,
+            email: 'owner@example.com',
+            provider: AuthProvider.email,
+            familyId: _familyId,
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+        ]);
+        await storage.saveCurrentUserId(_ownerId);
+
+        final container = ProviderContainer(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            powerSyncServiceProvider.overrideWithValue(harness.service),
+            clockProvider.overrideWithValue(() => DateTime.utc(2026, 1, 1)),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        expect(container.read(chartControllerProvider).profiles, isEmpty);
+        await _settle();
+        expect(
+          container.read(chartControllerProvider).profiles.single.name,
+          'Maya',
+        );
       },
     );
   });
@@ -1159,9 +1214,9 @@ void main() {
           ['state-$_childId', _childId, 0, now.toIso8601String(), 'daily'],
         );
         await _clearCrudQueue(harness.database);
-        await harness.service.applyAuthUsersToLegacy(storage);
-        await harness.service.applyFamilyDataToLegacy(storage);
-        await harness.service.applyPowerSyncDataToLegacy(storage);
+        await harness.service.hydrateAuthUsersFromPowerSync(storage);
+        await harness.service.hydrateFamilyCacheFromPowerSync(storage);
+        await harness.service.hydrateChartCacheFromPowerSync(storage);
 
         final container = ProviderContainer(
           overrides: [
@@ -1349,54 +1404,56 @@ void main() {
   });
 
   group('MC-048 offline and no-auth behavior', () {
-    test('no cloud config never connects, keeps queue, and preserves data across auth changes', () async {
-      final harness = await _openHarness();
-      addTearDown(harness.dispose);
-      await _seedFamily(harness);
-      await _clearCrudQueue(harness.database);
-      final service = harness.service;
-      expect(service.isCloudConfigured, isFalse);
-      expect(service.syncIndicator.status, SyncIndicatorStatus.offline);
+    test(
+      'sign-out retains pending work, then clears rows before another user',
+      () async {
+        final harness = await _openHarness();
+        addTearDown(harness.dispose);
+        await _seedFamily(harness);
+        await _clearCrudQueue(harness.database);
+        final service = harness.service;
+        expect(service.isCloudConfigured, isFalse);
+        expect(service.syncIndicator.status, SyncIndicatorStatus.offline);
 
-      await service.onSignedIn(
-        userId: _ownerId,
-        email: 'owner@example.com',
-        accessToken: 'local-token',
-      );
-      expect(service.isSignedIn, isTrue);
-      expect(service.lastSyncStatus, isNull);
-      await _settle(50);
-      expect(service.syncIndicator.status, SyncIndicatorStatus.pending);
+        await service.onSignedIn(
+          userId: _ownerId,
+          email: 'owner@example.com',
+          accessToken: 'local-token',
+        );
+        expect(service.isSignedIn, isTrue);
+        expect(service.lastSyncStatus, isNull);
+        await _settle(50);
+        expect(service.syncIndicator.status, SyncIndicatorStatus.pending);
 
-      expect(await service.placeX(_childId, note: 'offline one'), isTrue);
-      await _settle(80);
-      expect(await service.pendingUploadCount(), greaterThan(0));
-      final beforeCount = await service.xMarksForChild(_childId);
+        expect(await service.placeX(_childId, note: 'offline one'), isTrue);
+        await _settle(80);
+        expect(await service.pendingUploadCount(), greaterThan(0));
+        final beforeCount = await service.xMarksForChild(_childId);
 
-      await service.onSignedOut();
-      expect(service.isSignedIn, isFalse);
-      expect(service.syncIndicator.status, SyncIndicatorStatus.offline);
-      // Local data and queued uploads survive sign-out.
-      expect(await service.pendingUploadCount(), greaterThan(0));
-      expect(
-        await service.xMarksForChild(_childId),
-        hasLength(beforeCount.length),
-      );
+        await expectLater(service.onSignedOut(), throwsStateError);
+        expect(service.isSignedIn, isTrue);
+        expect(await service.pendingUploadCount(), greaterThan(0));
+        expect(
+          await service.xMarksForChild(_childId),
+          hasLength(beforeCount.length),
+        );
 
-      // "First sign-in" later connects without losing offline work.
-      await service.onSignedIn(
-        userId: _ownerId,
-        email: 'owner@example.com',
-        accessToken: 'local-token',
-      );
-      await _settle(80);
-      expect(await service.pendingUploadCount(), greaterThan(0));
-      expect(
-        await service.xMarksForChild(_childId),
-        hasLength(beforeCount.length),
-      );
-      expect(service.isCloudConfigured, isFalse);
-    });
+        await _clearCrudQueue(harness.database);
+        await service.onSignedOut();
+        expect(service.isSignedIn, isFalse);
+        expect(service.syncIndicator.status, SyncIndicatorStatus.offline);
+        expect(await service.pendingUploadCount(), 0);
+        expect(await service.childrenForFamily(_familyId), isEmpty);
+
+        await service.onSignedIn(
+          userId: 'other-user',
+          email: 'other@example.com',
+          accessToken: 'other-token',
+        );
+        expect(await service.childrenForFamily(_familyId), isEmpty);
+        expect(service.isCloudConfigured, isFalse);
+      },
+    );
 
     test('AppConfig detects offline vs configured builds', () {
       const offline = AppConfig();
@@ -1420,6 +1477,330 @@ void main() {
   });
 
   group('MC-050 migration from SharedPreferences', () {
+    test('new chart writes use the signed-in family mapping', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      const userId = '10000000-0000-4000-8000-000000000011';
+      const staleFamilyId = '20000000-0000-4000-8000-000000000022';
+      const activeFamilyId = '30000000-0000-4000-8000-000000000033';
+      final now = DateTime.utc(2026, 12, 27);
+      await storage.saveAuthUsers([
+        UserAccount(
+          id: userId,
+          email: 'parent@example.com',
+          provider: AuthProvider.email,
+          familyId: staleFamilyId,
+          createdAt: now,
+        ),
+      ]);
+      await storage.saveCurrentUserId(userId);
+
+      final directory = await Directory.systemTemp.createTemp(
+        'mercy_chart_active_family_',
+      );
+      addTearDown(() async {
+        await directory.delete(recursive: true);
+      });
+      final service = await PowerSyncService.open(
+        legacyStorage: storage,
+        databasePath: '${directory.path}/test.sqlite',
+        initializeSupabase: false,
+      );
+      addTearDown(service.dispose);
+      await service.onSignedIn(userId: userId, familyId: activeFamilyId);
+
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          powerSyncServiceProvider.overrideWithValue(service),
+          clockProvider.overrideWithValue(() => now),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final child = await container
+          .read(chartControllerProvider.notifier)
+          .addChild(
+            name: 'Maya',
+            avatarEmoji: '🌟',
+            avatarColorValue: 0xFF2D7D6F,
+            prizes: const [],
+            resetFrequency: ResetFrequency.daily,
+          );
+
+      expect(await service.childrenForFamily(activeFamilyId), hasLength(1));
+      expect(await service.childrenForFamily(staleFamilyId), isEmpty);
+      expect(await service.pendingUploadCount(), greaterThan(0));
+      await service.hydrateChartCacheFromPowerSync(
+        storage,
+        familyId: activeFamilyId,
+        force: true,
+      );
+      await container
+          .read(chartControllerProvider.notifier)
+          .refreshAndCheckResets();
+      expect(
+        container.read(chartControllerProvider).profiles.single.id,
+        child.id,
+      );
+    });
+
+    test('PowerSync remains the durable source after legacy cutover', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final temp = await Directory.systemTemp.createTemp(
+        'mercy_chart_source_of_truth_',
+      );
+      PowerSyncService? firstService;
+      PowerSyncService? secondService;
+      addTearDown(() async {
+        await firstService?.dispose();
+        await secondService?.dispose();
+        if (temp.existsSync()) {
+          await temp.delete(recursive: true);
+        }
+      });
+
+      const userId = '10000000-0000-4000-8000-000000000011';
+      const familyId = '20000000-0000-4000-8000-000000000022';
+      const childId = '30000000-0000-4000-8000-000000000033';
+      final createdAt = DateTime.utc(2026, 12, 27);
+      await storage.saveAuthUsers([
+        UserAccount(
+          id: userId,
+          email: 'parent@example.com',
+          provider: AuthProvider.email,
+          familyId: familyId,
+          createdAt: createdAt,
+        ),
+      ]);
+      await storage.saveFamilies([
+        Family(
+          id: familyId,
+          ownerId: userId,
+          name: 'Current Family',
+          createdAt: createdAt,
+        ),
+      ]);
+      await storage.saveFamilyMembers([
+        FamilyMember(
+          familyId: familyId,
+          userId: userId,
+          role: FamilyRole.owner,
+          joinedAt: createdAt,
+        ),
+      ]);
+      await storage.saveProfiles([
+        ChildProfile(
+          id: childId,
+          name: 'Maya',
+          avatarEmoji: '🌟',
+          avatarColorValue: 0xFF2D7D6F,
+          prizes: const [],
+          currentXCount: 1,
+          resetFrequency: ResetFrequency.daily,
+          lastResetAt: createdAt,
+        ),
+      ]);
+      await storage.saveActiveChildId(childId);
+      await storage.saveThemeMode(ThemeMode.dark);
+      await storage.saveCurrentUserId(userId);
+
+      final databasePath = '${temp.path}/mercy_chart.sqlite';
+      firstService = await PowerSyncService.open(
+        legacyStorage: storage,
+        databasePath: databasePath,
+        initializeSupabase: false,
+      );
+
+      expect(storage.isPowerSyncSourceOfTruth, isTrue);
+      expect(storage.loadProfiles().single.name, 'Maya');
+      expect(storage.loadFamilies().single.id, familyId);
+      expect(storage.loadFamilyMembers().single.userId, userId);
+      expect(prefs.getString('mercy_chart_profiles_v1'), isNull);
+      expect(prefs.getString('mercy_chart_families_v1'), isNull);
+      expect(storage.loadThemeMode(), ThemeMode.dark);
+      expect(storage.loadCurrentUserId(), userId);
+
+      await storage.saveProfiles([
+        storage.loadProfiles().single.copyWith(name: 'Maya Updated'),
+      ]);
+      expect(
+        (await firstService.database.getAll(
+          'SELECT name FROM children WHERE id = ?',
+          [childId],
+        )).single['name'],
+        'Maya Updated',
+      );
+      expect(prefs.getString('mercy_chart_profiles_v1'), isNull);
+      await storage.saveFamilies([
+        storage.loadFamilies().single.copyWith(name: 'Current Family Updated'),
+      ]);
+      expect(
+        (await firstService.database.getAll(
+          'SELECT name FROM families WHERE id = ?',
+          [familyId],
+        )).single['name'],
+        'Current Family Updated',
+      );
+
+      await firstService.dispose();
+      firstService = null;
+      await prefs.setString(
+        'mercy_chart_profiles_v1',
+        jsonEncode([
+          ChildProfile(
+            id: 'legacy-stale-child',
+            name: 'Stale duplicate',
+            avatarEmoji: '🌟',
+            avatarColorValue: 0xFF2D7D6F,
+            prizes: const [],
+            resetFrequency: ResetFrequency.daily,
+            lastResetAt: createdAt,
+          ).toJson(),
+        ]),
+      );
+
+      final restoredStorage = StorageService(prefs);
+      secondService = await PowerSyncService.open(
+        legacyStorage: restoredStorage,
+        databasePath: databasePath,
+        initializeSupabase: false,
+      );
+
+      expect(restoredStorage.loadProfiles().map((profile) => profile.name), [
+        'Maya Updated',
+      ]);
+      expect(
+        restoredStorage.loadFamilies().single.name,
+        'Current Family Updated',
+      );
+      expect(restoredStorage.loadActiveChildId(), childId);
+      expect(prefs.getString('mercy_chart_profiles_v1'), isNull);
+      expect(restoredStorage.loadThemeMode(), ThemeMode.dark);
+      expect(restoredStorage.loadCurrentUserId(), userId);
+    });
+    test(
+      'only mirrors the active family when legacy data has stale families',
+      () async {
+        final temp = await Directory.systemTemp.createTemp(
+          'mercy_chart_family_scope_',
+        );
+        addTearDown(() async {
+          if (temp.existsSync()) {
+            await temp.delete(recursive: true);
+          }
+        });
+        final storage = await _memoryStorage();
+        const ownerId = '10000000-0000-4000-8000-000000000001';
+        const activeFamilyId = '20000000-0000-4000-8000-000000000002';
+        const staleFamilyId = '30000000-0000-4000-8000-000000000003';
+        const activeInviteCode = 'ACTIVE12';
+        const staleInviteCode = 'STALE123';
+
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: ownerId,
+            email: 'parent@example.com',
+            provider: AuthProvider.email,
+            familyId: activeFamilyId,
+            createdAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+        await storage.saveFamilies([
+          Family(
+            id: activeFamilyId,
+            ownerId: ownerId,
+            name: 'Current Family',
+            createdAt: DateTime.utc(2026, 12, 27),
+          ),
+          Family(
+            id: staleFamilyId,
+            ownerId: 'old-owner',
+            name: 'Stale Family',
+            createdAt: DateTime.utc(2025, 12, 27),
+          ),
+        ]);
+        await storage.saveFamilyMembers([
+          FamilyMember(
+            familyId: activeFamilyId,
+            userId: ownerId,
+            role: FamilyRole.owner,
+            joinedAt: DateTime.utc(2026, 12, 27),
+          ),
+          FamilyMember(
+            familyId: staleFamilyId,
+            userId: 'old-owner',
+            role: FamilyRole.owner,
+            joinedAt: DateTime.utc(2025, 12, 27),
+          ),
+        ]);
+        await storage.saveFamilyInvites([
+          FamilyInvite(
+            code: activeInviteCode,
+            familyId: activeFamilyId,
+            createdByUserId: ownerId,
+            createdAt: DateTime.utc(2026, 12, 27),
+            expiresAt: DateTime.utc(2027, 1, 3),
+          ),
+          FamilyInvite(
+            code: staleInviteCode,
+            familyId: staleFamilyId,
+            createdByUserId: 'old-owner',
+            createdAt: DateTime.utc(2025, 12, 27),
+            expiresAt: DateTime.utc(2026, 1, 3),
+          ),
+        ]);
+        await storage.saveCurrentUserId(ownerId);
+
+        final service = await PowerSyncService.open(
+          legacyStorage: storage,
+          databasePath: '${temp.path}/mercy_chart.sqlite',
+          initializeSupabase: false,
+        );
+        addTearDown(service.dispose);
+
+        expect(
+          (await service.database.getAll('SELECT id FROM families'))
+              .map((row) => row['id']),
+          [activeFamilyId],
+        );
+        expect(
+          (await service.database.getAll(
+            'SELECT family_id FROM family_members',
+          )).map((row) => row['family_id']),
+          [activeFamilyId],
+        );
+        expect(
+          (await service.database.getAll('SELECT code FROM invites'))
+              .map((row) => row['code']),
+          [activeInviteCode],
+        );
+
+        final operations = await _crudEntries(service.database);
+        expect(
+          operations
+              .where((op) => op['type'] == 'families')
+              .map((op) => op['id']),
+          [activeFamilyId],
+        );
+        expect(
+          operations
+              .where((op) => op['type'] == 'family_members')
+              .map((op) => op['data']['family_id']),
+          [activeFamilyId],
+        );
+        expect(
+          operations
+              .where((op) => op['type'] == 'invites')
+              .map((op) => op['data']['code']),
+          [activeInviteCode],
+        );
+      },
+    );
+
     test('migrates profiles, prizes, chart_state, and x_marks once', () async {
       final harness = await _openHarness();
       addTearDown(harness.dispose);
@@ -1534,7 +1915,7 @@ void main() {
       // legacy cache preserves the chart.
       expect(await harness.service.pendingUploadCount(), greaterThan(0));
       expect(
-        await harness.service.applyPowerSyncDataToLegacy(storage),
+        await harness.service.hydrateChartCacheFromPowerSync(storage),
         isFalse,
       );
       final loadedProfiles = storage.loadProfiles();
@@ -1590,11 +1971,89 @@ void main() {
         expect(service.syncIndicator.status, SyncIndicatorStatus.offline);
       },
     );
+
+    test(
+      'restored owner membership re-mirrors legacy children after membership',
+      () async {
+        final temp = await Directory.systemTemp.createTemp(
+          'mercy_chart_membership_repair_',
+        );
+        addTearDown(() async {
+          if (temp.existsSync()) {
+            await temp.delete(recursive: true);
+          }
+        });
+        final storage = await _memoryStorage();
+        const userId = '10000000-0000-4000-8000-000000000001';
+        const familyId = '20000000-0000-4000-8000-000000000002';
+        const childId = '30000000-0000-4000-8000-000000000003';
+        await storage.saveAuthUsers([
+          UserAccount(
+            id: userId,
+            email: 'parent@example.com',
+            provider: AuthProvider.email,
+            familyId: familyId,
+            createdAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+        await storage.saveFamilies([
+          Family(
+            id: familyId,
+            ownerId: userId,
+            name: 'Parent Family',
+            createdAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+        await storage.saveCurrentUserId(userId);
+        await storage.saveProfiles([
+          ChildProfile(
+            id: childId,
+            name: 'Maya',
+            avatarEmoji: '🌟',
+            avatarColorValue: 0xFF2D7D6F,
+            prizes: const [],
+            resetFrequency: ResetFrequency.daily,
+            lastResetAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+
+        final service = await PowerSyncService.open(
+          legacyStorage: storage,
+          databasePath: '${temp.path}/mercy_chart.sqlite',
+        );
+        addTearDown(service.dispose);
+        await _clearCrudQueue(service.database);
+        await service.database.execute('DELETE FROM children WHERE id = ?', [
+          childId,
+        ]);
+        await _clearCrudQueue(service.database);
+
+        await storage.saveFamilyMembers([
+          FamilyMember(
+            familyId: familyId,
+            userId: userId,
+            role: FamilyRole.owner,
+            joinedAt: DateTime.utc(2026, 12, 27),
+          ),
+        ]);
+
+        expect(await service.childrenForFamily(familyId), hasLength(1));
+        final ops = await _crudEntries(service.database);
+        final membershipIndex = ops.indexWhere(
+          (op) => op['type'] == 'family_members' && op['op'] == 'PUT',
+        );
+        final childIndex = ops.indexWhere(
+          (op) => op['type'] == 'children' && op['op'] == 'PUT',
+        );
+        expect(membershipIndex, greaterThanOrEqualTo(0));
+        expect(childIndex, greaterThan(membershipIndex));
+      },
+    );
   });
 
   group('MC-049 sync indicator state', () {
     test('tooltips match required copy for every state', () {
-      expect(const SyncIndicatorState.offline().tooltip, 'Offline mode');
+      expect(const SyncIndicatorState.offline().tooltip, 'Not signed in');
       expect(const SyncIndicatorState.synced().tooltip, 'All changes synced');
       expect(const SyncIndicatorState.pending(1).tooltip, '1 change pending');
       expect(const SyncIndicatorState.pending(3).tooltip, '3 changes pending');

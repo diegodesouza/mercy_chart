@@ -28,20 +28,18 @@ enum StorageChangeKind {
   currentUserId,
 }
 
-/// Listener invoked after a legacy write succeeds.
+/// Listener invoked after a storage write succeeds.
 typedef StorageChangeListener = Future<void> Function(
   StorageChangeKind kind,
   StorageService storage,
 );
 
-/// Local persistence cache and PowerSync migration source.
+/// Synchronous app-data cache and legacy SharedPreferences migration source.
 ///
-/// Historically this class was the app's only storage (SharedPreferences).
-/// With PowerSync enabled it is retained as a synchronous in-memory-first
-/// cache for the existing controllers and as the one-time migration source
-/// (MC-050). In the real app a [StorageChangeListener] mirrors every write
-/// into the PowerSync SQLite database. SharedPreferences is still used for
-/// small device-only session/preference values and the migration flag.
+/// Once PowerSync is initialized, chart and family data live durably in its
+/// local database; this class keeps only the in-memory view needed by existing
+/// synchronous services. Device settings and auth-session metadata remain in
+/// SharedPreferences.
 class StorageService {
   StorageService(this._prefs);
 
@@ -64,21 +62,143 @@ class StorageService {
       'mercy_chart_pending_family_changes_v1';
   static const String _placeholderFamiliesKey =
       'mercy_chart_placeholder_families_v1';
+  static const List<String> _legacyEntityKeys = [
+    _profilesKey,
+    _xMarkHistoryKey,
+    _activeChildIdKey,
+    _authUsersKey,
+    _familiesKey,
+    _familyMembersKey,
+    _familyInvitesKey,
+    _cloudSnapshotsKey,
+    _pendingFamilyChangesKey,
+  ];
 
   final SharedPreferences _prefs;
   StorageChangeListener? _changeListener;
+  bool _powerSyncIsSourceOfTruth = false;
+  List<ChildProfile>? _profilesCache;
+  List<XMark>? _historyCache;
+  String? _activeChildIdCache;
+  List<UserAccount>? _authUsersCache;
+  List<Family>? _familiesCache;
+  List<FamilyMember>? _familyMembersCache;
+  List<FamilyInvite>? _familyInvitesCache;
+  Map<String, dynamic>? _cloudSnapshotsCache;
+  List<Map<String, dynamic>>? _pendingFamilyChangesCache;
 
   /// Registers the PowerSync mirror (or removes it with `null`).
   void setChangeListener(StorageChangeListener? listener) {
     _changeListener = listener;
   }
 
+  bool get isPowerSyncSourceOfTruth => _powerSyncIsSourceOfTruth;
+
+  /// Stops reading or writing durable legacy copies of synced app data.
+  ///
+  /// Call after the legacy rows have been imported and the cache has been
+  /// hydrated from PowerSync.
+  void usePowerSyncAsSourceOfTruth() {
+    if (_powerSyncIsSourceOfTruth) return;
+    _profilesCache = loadProfiles();
+    _historyCache = loadXMarkHistory();
+    _activeChildIdCache = loadActiveChildId();
+    _authUsersCache = loadAuthUsers();
+    _familiesCache = loadFamilies();
+    _familyMembersCache = loadFamilyMembers();
+    _familyInvitesCache = loadFamilyInvites();
+    _cloudSnapshotsCache = const {};
+    _pendingFamilyChangesCache = const [];
+    _powerSyncIsSourceOfTruth = true;
+  }
+
+  /// Clears account-owned in-memory data after PowerSync clears its database.
+  ///
+  /// Device settings and auth-session metadata are intentionally retained.
+  void clearPowerSyncAccountCache() {
+    if (!_powerSyncIsSourceOfTruth) return;
+    _profilesCache = const [];
+    _historyCache = const [];
+    _activeChildIdCache = null;
+    _authUsersCache = const [];
+    _familiesCache = const [];
+    _familyMembersCache = const [];
+    _familyInvitesCache = const [];
+    _cloudSnapshotsCache = const {};
+    _pendingFamilyChangesCache = const [];
+  }
+
+  /// Removes the old duplicated entity snapshots after PowerSync hydration.
+  Future<void> clearLegacySyncedData() async {
+    if (!_powerSyncIsSourceOfTruth) {
+      throw StateError(
+        'PowerSync must be authoritative before clearing legacy data.',
+      );
+    }
+    for (final key in _legacyEntityKeys) {
+      final removed = await _prefs.remove(key);
+      if (!removed) {
+        throw StateError('Could not remove legacy storage key $key.');
+      }
+    }
+  }
+
+  /// Discards legacy guest-owned data before a permanent account can use it.
+  Future<void> discardAnonymousAccountData() async {
+    for (final key in [
+      ..._legacyEntityKeys,
+      _authTokenKey,
+      _currentUserIdKey,
+    ]) {
+      final removed = await _prefs.remove(key);
+      if (!removed) {
+        throw StateError('Could not remove legacy storage key $key.');
+      }
+    }
+  }
+
+  Future<bool> _savePowerSyncValue<T>({
+    required StorageChangeKind kind,
+    required T previous,
+    required T next,
+    required void Function(T value) updateCache,
+  }) async {
+    updateCache(next);
+    try {
+      return await _afterWrite(true, kind);
+    } on Object {
+      updateCache(previous);
+      rethrow;
+    }
+  }
+
   Future<bool> _afterWrite(bool ok, StorageChangeKind kind) async {
-    if (!ok || _changeListener == null) {
+    if (!ok) {
       return ok;
     }
+    final listener = _changeListener;
+    if (listener == null) {
+      if (_powerSyncIsSourceOfTruth &&
+          switch (kind) {
+            StorageChangeKind.profiles ||
+            StorageChangeKind.xMarkHistory ||
+            StorageChangeKind.activeChildId ||
+            StorageChangeKind.authUsers ||
+            StorageChangeKind.families ||
+            StorageChangeKind.familyMembers ||
+            StorageChangeKind.familyInvites => true,
+            _ => false,
+          }) {
+        throw StateError('PowerSync storage listener is not configured.');
+      }
+      return ok;
+    }
+    if (_powerSyncIsSourceOfTruth) {
+      await listener(kind, this);
+      return true;
+    }
     try {
-      await _changeListener!(kind, this);
+      await listener(kind, this);
     } on Object catch (error, stackTrace) {
       // A mirror failure must never lose or block the local write.
       developer.log(
@@ -110,6 +230,9 @@ class StorageService {
   }
 
   List<ChildProfile> loadProfiles() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _profilesCache ?? const [];
+    }
     final String? raw;
     try {
       raw = _prefs.getString(_profilesKey);
@@ -143,6 +266,14 @@ class StorageService {
   }
 
   Future<bool> saveProfiles(List<ChildProfile> profiles) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.profiles,
+        previous: _profilesCache ?? const [],
+        next: List<ChildProfile>.unmodifiable(profiles),
+        updateCache: (value) => _profilesCache = value,
+      );
+    }
     final encoded = jsonEncode(
       profiles.map((profile) => profile.toJson()).toList(growable: false),
     );
@@ -151,6 +282,9 @@ class StorageService {
   }
 
   String? loadActiveChildId() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _activeChildIdCache;
+    }
     try {
       return _prefs.getString(_activeChildIdKey);
     } on TypeError {
@@ -159,6 +293,14 @@ class StorageService {
   }
 
   Future<bool> saveActiveChildId(String? id) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.activeChildId,
+        previous: _activeChildIdCache,
+        next: id,
+        updateCache: (value) => _activeChildIdCache = value,
+      );
+    }
     final ok = id == null
         ? await _prefs.remove(_activeChildIdKey)
         : await _prefs.setString(_activeChildIdKey, id);
@@ -201,6 +343,9 @@ class StorageService {
   }
 
   List<XMark> loadXMarkHistory() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _historyCache ?? const [];
+    }
     final String? raw;
     try {
       raw = _prefs.getString(_xMarkHistoryKey);
@@ -234,6 +379,14 @@ class StorageService {
   }
 
   Future<bool> saveXMarkHistory(List<XMark> history) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.xMarkHistory,
+        previous: _historyCache ?? const [],
+        next: List<XMark>.unmodifiable(history),
+        updateCache: (value) => _historyCache = value,
+      );
+    }
     final encoded = jsonEncode(
       history.map((mark) => mark.toJson()).toList(growable: false),
     );
@@ -242,6 +395,9 @@ class StorageService {
   }
 
   List<UserAccount> loadAuthUsers() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _authUsersCache ?? const [];
+    }
     final raw = _readString(_authUsersKey);
     if (raw == null) {
       return const [];
@@ -268,6 +424,14 @@ class StorageService {
   }
 
   Future<bool> saveAuthUsers(List<UserAccount> users) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.authUsers,
+        previous: _authUsersCache ?? const [],
+        next: List<UserAccount>.unmodifiable(users),
+        updateCache: (value) => _authUsersCache = value,
+      );
+    }
     final encoded = jsonEncode(
       users.map((user) => user.toJson()).toList(growable: false),
     );
@@ -276,6 +440,9 @@ class StorageService {
   }
 
   List<Family> loadFamilies() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _familiesCache ?? const [];
+    }
     final raw = _readString(_familiesKey);
     if (raw == null) {
       return const [];
@@ -302,6 +469,14 @@ class StorageService {
   }
 
   Future<bool> saveFamilies(List<Family> families) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.families,
+        previous: _familiesCache ?? const [],
+        next: List<Family>.unmodifiable(families),
+        updateCache: (value) => _familiesCache = value,
+      );
+    }
     final encoded = jsonEncode(
       families.map((family) => family.toJson()).toList(growable: false),
     );
@@ -328,6 +503,11 @@ class StorageService {
   }
 
   Map<String, dynamic> loadCloudSnapshots() {
+    if (_powerSyncIsSourceOfTruth) {
+      return Map<String, dynamic>.unmodifiable(
+        _cloudSnapshotsCache ?? const {},
+      );
+    }
     final raw = _readString(_cloudSnapshotsKey);
     if (raw == null) {
       return const {};
@@ -356,6 +536,16 @@ class StorageService {
     String familyId,
     Map<String, dynamic> snapshot,
   ) async {
+    if (_powerSyncIsSourceOfTruth) {
+      final previous = _cloudSnapshotsCache ?? const <String, dynamic>{};
+      final next = Map<String, dynamic>.from(previous)..[familyId] = snapshot;
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.cloudSnapshots,
+        previous: previous,
+        next: Map<String, dynamic>.unmodifiable(next),
+        updateCache: (value) => _cloudSnapshotsCache = value,
+      );
+    }
     final snapshots = Map<String, dynamic>.from(loadCloudSnapshots());
     snapshots[familyId] = snapshot;
     final ok = await _prefs.setString(
@@ -381,6 +571,9 @@ class StorageService {
   }
 
   List<FamilyMember> loadFamilyMembers() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _familyMembersCache ?? const [];
+    }
     final raw = _readString(_familyMembersKey);
     if (raw == null) {
       return const [];
@@ -407,6 +600,14 @@ class StorageService {
   }
 
   Future<bool> saveFamilyMembers(List<FamilyMember> members) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.familyMembers,
+        previous: _familyMembersCache ?? const [],
+        next: List<FamilyMember>.unmodifiable(members),
+        updateCache: (value) => _familyMembersCache = value,
+      );
+    }
     final encoded = jsonEncode(
       members.map((member) => member.toJson()).toList(growable: false),
     );
@@ -415,6 +616,9 @@ class StorageService {
   }
 
   List<FamilyInvite> loadFamilyInvites() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _familyInvitesCache ?? const [];
+    }
     final raw = _readString(_familyInvitesKey);
     if (raw == null) {
       return const [];
@@ -441,6 +645,14 @@ class StorageService {
   }
 
   Future<bool> saveFamilyInvites(List<FamilyInvite> invites) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.familyInvites,
+        previous: _familyInvitesCache ?? const [],
+        next: List<FamilyInvite>.unmodifiable(invites),
+        updateCache: (value) => _familyInvitesCache = value,
+      );
+    }
     final encoded = jsonEncode(
       invites.map((invite) => invite.toJson()).toList(growable: false),
     );
@@ -489,6 +701,9 @@ class StorageService {
       loadPlaceholderFamilyIds().contains(familyId);
 
   List<Map<String, dynamic>> loadPendingFamilyChanges() {
+    if (_powerSyncIsSourceOfTruth) {
+      return _pendingFamilyChangesCache ?? const [];
+    }
     final raw = _readString(_pendingFamilyChangesKey);
     if (raw == null) {
       return const [];
@@ -510,6 +725,14 @@ class StorageService {
   Future<bool> savePendingFamilyChanges(
     List<Map<String, dynamic>> changes,
   ) async {
+    if (_powerSyncIsSourceOfTruth) {
+      return _savePowerSyncValue(
+        kind: StorageChangeKind.pendingChanges,
+        previous: _pendingFamilyChangesCache ?? const [],
+        next: List<Map<String, dynamic>>.unmodifiable(changes),
+        updateCache: (value) => _pendingFamilyChangesCache = value,
+      );
+    }
     final ok = await _prefs.setString(
       _pendingFamilyChangesKey,
       jsonEncode(changes),

@@ -56,7 +56,7 @@ class _IndicatorAppBar extends StatelessWidget {
 
 void main() {
   group('MC-049 sync indicator widget', () {
-    testWidgets('signed out shows gray circle and Offline mode tooltip', (
+    testWidgets('signed out shows gray circle and Not signed in tooltip', (
       WidgetTester tester,
     ) async {
       final storage = await _memoryStorage();
@@ -69,11 +69,11 @@ void main() {
       final icon = tester.widget<Icon>(dot);
       expect(icon.icon, Icons.circle);
       expect(icon.color, SyncStatusIndicator.offlineColor);
-      expect(find.byTooltip('Offline mode'), findsOneWidget);
+      expect(find.byTooltip('Not signed in'), findsOneWidget);
 
       await tester.tap(dot);
       await tester.pump();
-      expect(find.text('Offline mode'), findsOneWidget);
+      expect(find.text('Not signed in'), findsOneWidget);
       await tester.pump(const Duration(seconds: 2));
     });
 
@@ -137,7 +137,7 @@ void main() {
       },
     );
 
-    testWidgets('signed in legacy fallback (no PowerSync service) is synced', (
+    testWidgets('signed in without a sync service shows unavailable', (
       WidgetTester tester,
     ) async {
       final storage = await _memoryStorage(signedIn: true);
@@ -145,16 +145,20 @@ void main() {
       await tester.pumpWidget(_indicatorHost(storage: storage));
       await tester.pump();
 
-      final dot = find.byKey(const ValueKey('sync-status-synced'));
-      expect(dot, findsOneWidget);
-      expect(tester.widget<Icon>(dot).color, SyncStatusIndicator.syncedColor);
-      expect(find.byTooltip('All changes synced'), findsOneWidget);
+      final iconFinder = find.byKey(const ValueKey('sync-status-unavailable'));
+      expect(iconFinder, findsOneWidget);
+      expect(tester.widget<Icon>(iconFinder).icon, Icons.cloud_off);
+      expect(
+        tester.widget<Icon>(iconFinder).color,
+        SyncStatusIndicator.unavailableColor,
+      );
+      expect(find.byTooltip('Sync unavailable'), findsOneWidget);
     });
 
     testWidgets('ChartScreen app bar renders the indicator top-right', (
       WidgetTester tester,
     ) async {
-      final storage = await _memoryStorage();
+      final storage = await _memoryStorage(signedIn: true);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -167,7 +171,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byType(AppBar),
-          matching: find.byKey(const ValueKey('sync-status-offline')),
+          matching: find.byKey(const ValueKey('sync-status-unavailable')),
         ),
         findsOneWidget,
       );

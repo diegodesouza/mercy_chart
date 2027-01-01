@@ -130,6 +130,13 @@ class ChartController extends Notifier<AppChartState> {
       _powerSyncSubscription = powerSync.watchFamilyDataChanges().listen((_) {
         unawaited(_reloadFromPowerSync(powerSync));
       });
+      // Sync may finish before this provider subscribes, so read the local
+      // PowerSync snapshot once to catch rows whose update event was missed.
+      Future<void>.microtask(() {
+        if (ref.mounted) {
+          unawaited(_reloadFromPowerSync(powerSync));
+        }
+      });
       ref.onDispose(() {
         _powerSyncSubscription?.cancel();
       });
@@ -157,8 +164,8 @@ class ChartController extends Notifier<AppChartState> {
     );
   }
 
-  /// Applies data from PowerSync's local SQLite tables to the legacy cache and
-  /// updates the UI. Coalesces bursts of table notifications.
+  /// Applies PowerSync data to the in-memory cache and updates the UI.
+  /// Coalesces bursts of table notifications.
   Future<void> _reloadFromPowerSync(
     PowerSyncService powerSync, {
     bool force = false,
@@ -169,7 +176,7 @@ class ChartController extends Notifier<AppChartState> {
     }
     _reloadingFromPowerSync = true;
     try {
-      final changed = await powerSync.applyPowerSyncDataToLegacy(
+      final changed = await powerSync.hydrateChartCacheFromPowerSync(
         ref.read(storageServiceProvider),
         force: force,
       );
@@ -260,6 +267,11 @@ class ChartController extends Notifier<AppChartState> {
     );
 
     final updated = [...state.profiles, profile];
+    final powerSync = ref.read(powerSyncServiceProvider);
+    if (powerSync != null) {
+      await powerSync.createChild(profile);
+    }
+
     state = state.copyWith(
       profiles: updated,
       activeChildId: profile.id,

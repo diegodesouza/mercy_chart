@@ -6,6 +6,7 @@ import 'package:mercy_chart/data/services/storage_service.dart';
 import 'package:mercy_chart/domain/models/child_profile.dart';
 import 'package:mercy_chart/domain/models/prize_config.dart';
 import 'package:mercy_chart/domain/models/x_mark.dart';
+import 'package:mercy_chart/domain/services/auth_service.dart';
 import 'package:mercy_chart/domain/services/chart_service.dart';
 import 'package:mercy_chart/ui/core/state/chart_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -136,6 +137,12 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
+      await AuthService(
+        storageService: storage,
+        clock: () => now,
+      ).signUp('parent@example.com', 'password123');
+      await storage.saveProfiles([makeChild()]);
+      await storage.saveActiveChildId('child-1');
 
       await tester.pumpWidget(
         ProviderScope(
@@ -146,9 +153,6 @@ void main() {
           child: const MercyChartApp(),
         ),
       );
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Start With Sample Chart'));
       await tester.pumpAndSettle();
 
       await tester.tap(find.text('Place X'));

@@ -1,0 +1,18 @@
+_type: cloud
+name: mercy-chart
+region: us
+
+replication:
+  connections:
+    - type: postgresql
+      hostname: db.rqakzdxbnmgctokvkuop.supabase.co
+      port: 5432
+      database: postgres
+      username: powersync_4d320b34c7fc9a59b171d56c
+      password:
+        secret: !env POWERSYNC_DATABASE_PASSWORD
+
+client_auth:
+  supabase: true
+  supabase_jwt_secret:
+    secret: !env POWERSYNC_SUPABASE_JWT_SECRET   

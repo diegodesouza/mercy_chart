@@ -26,6 +26,9 @@ class SupabaseAuthenticator implements Authenticator {
     if (session == null) {
       throw StateError('Not logged in');
     }
+    if (session.user.isAnonymous) {
+      throw StateError('A parent account is required to sync.');
+    }
     if (session.isExpired) {
       session = (await auth.refreshSession()).session ?? session;
     }

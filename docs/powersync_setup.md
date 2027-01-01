@@ -1,8 +1,9 @@
 # PowerSync + Supabase Setup (MC-041…MC-050)
 
-Mercy Chart is local-first. The app opens a PowerSync-managed SQLite database
-on every launch. Without cloud credentials it never connects, and every read
-and write continues to work offline.
+Mercy Chart requires a permanent Supabase Auth account and PowerSync
+configuration before showing family or chart data. PowerSync keeps that
+account's data in a local SQLite database for offline use and syncs it to
+Supabase when connected.
 
 ## 1. Supabase schema (MC-041)
 
@@ -20,61 +21,101 @@ of them, and adds membership-scoped policies plus `accept_family_invite(text)`.
 ## 2. PowerSync Cloud instance (MC-042)
 
 1. Create a PowerSync Cloud instance (free tier: 2 GB/month, 50 clients).
-2. Run `supabase/powersync_role.sql` in Supabase after replacing the password.
+2. Apply the account-hardening migration after the base schema. It adds
+   restrictive policies that reject anonymous Auth users and revokes direct
+   table access from the unauthenticated `anon` role.
+3. Run `supabase/powersync_role.sql` in Supabase after replacing the password.
    It creates `powersync_role` with `REPLICATION BYPASSRLS`, grants `SELECT` on
    all `public` tables, and creates the `powersync` logical replication
    publication for the seven synced tables.
-3. Add a Supabase database connection in PowerSync using
+4. Add a Supabase database connection in PowerSync using
    `postgresql://powersync_role:<password>@db.<project-ref>.supabase.co:5432/postgres`.
-4. Under **Client Auth**, enable **Use Supabase Auth** (JWT verified against
+5. Under **Client Auth**, enable **Use Supabase Auth** (JWT verified against
    the project's JWKS endpoint).
-5. Deploy `powersync/sync-config.yaml` (Sync Streams, edition 3). It defines
-   one auto-subscribed stream, `family_data`, with the seven family-scoped
-   queries. Validate it in the dashboard and confirm each client only receives
-   rows for families it belongs to.
+6. Disable anonymous sign-ins in Supabase Auth settings and deploy
+   `powersync/sync-config.yaml` (Sync Streams, edition 3). Every stream is
+   auto-subscribed because the Flutter client does not create stream
+   subscriptions explicitly. The stream queries filter out anonymous JWTs and
+   include only owned or joined families. Deploy changes with
+   `powersync deploy sync-config --directory powersync`.
 
 ## 3. Flutter configuration (MC-043 / MC-044)
 
-Pass the public client settings at build/run time:
+For web builds, install the PowerSync SQLite WebAssembly and worker assets
+after `flutter pub get` and whenever the PowerSync package is upgraded:
 
 ```bash
-flutter run --dart-define-from-file=.env
+flutter pub run powersync:setup_web
 ```
 
-Or pass the values explicitly:
+Put only the three client settings below in `.client.env`. Do not put Supabase
+secret keys, database passwords, or JWT secrets in a file passed to Flutter:
 
 ```bash
-flutter run \
-  --dart-define=SUPABASE_URL=https://<project-ref>.supabase.co \
-  --dart-define=SUPABASE_PUBLISHABLE_KEY=<publishable-key> \
-  --dart-define=POWERSYNC_URL=https://<instance>.powersync.journeyapps.com
+SUPABASE_URL=https://<project-ref>.supabase.co
+SUPABASE_PUBLISHABLE_KEY=<publishable-key>
+POWERSYNC_URL=https://<instance>.powersync.journeyapps.com
 ```
 
-Without these defines the app runs in offline mode: `PowerSyncDatabase` is
-still created with the application documents directory, but `connect()` is not
-called.
+Run the app with:
+
+```bash
+flutter run --dart-define-from-file=.client.env
+```
+
+Missing Supabase or PowerSync configuration stops startup rather than opening
+the chart in an unauthenticated mode. PowerSync can be temporarily offline
+after a user has signed in; local changes remain in that account's database
+until sync succeeds.
+
+Supabase Auth initializes before the app is shown. Anonymous sessions are
+rejected by the app and cannot sync through PowerSync. Signing out clears the
+local PowerSync database after pending uploads drain; sign-out is blocked while
+uploads remain queued, so pending data cannot be lost or uploaded under a
+different account.
 
 What is wired in code:
 
 - `lib/data/powersync/powersync_schema.dart` — `Schema` matching the tables.
 - `lib/data/powersync/powersync_service.dart` — singleton `PowerSyncDatabase`
   (through `powerSyncServiceProvider`), query subscriptions, write path,
-  invite operations, migration, and sync indicator stream.
+  invite operations, one-time import, cache hydration, and sync indicator
+  stream.
 - `lib/data/powersync/supabase_authenticator.dart` — `SupabaseAuthenticator`
   implementing PowerSync v2 `Authenticator` using the Supabase access token.
 - `lib/data/powersync/mutation_uploader.dart` — `SupabaseMutationUploader`
   implementing PowerSync v2 `MutationUploader`, converting SQLite integer
   booleans to Postgres booleans and applying writes through
-  `backend_write_executor.dart`. RLS/permission errors are skipped; network and
-  other errors are rethrown so PowerSync retries.
+  `backend_write_executor.dart`. RLS/permission errors remain queued and are
+  reported for retry rather than being dropped. On owner sign-in, the app
+  adopts the existing Supabase family ID when a restored local family ID is
+  stale, repairs a missing membership with an insert before connecting, and
+  re-mirrors cached chart data so family-scoped RLS can authorize its writes.
 - `AuthController` calls `onSignedIn()` → `db.connect(...)` and
-  `onSignedOut()` → `db.disconnect()`.
+  `onSignedOut()` → `db.disconnectAndClear()`.
 
 ## 4. Local data migration (MC-050)
 
-On the first launch after upgrading, `PowerSyncService.migrateFromLegacy()`
-checks the SharedPreferences flag `mercy_chart_powersync_migration_v1`. If it
-is absent it reads the existing profiles/chart history and writes children,
-prizes, chart_state and x_marks into SQLite using `INSERT OR IGNORE`, then sets
-the flag. Running it again is a no-op. Signed-in users upload those rows on the
-next sync; offline users keep them locally until they sign in.
+At startup, `PowerSyncService.open()` performs an idempotent legacy import only
+when the PowerSync database's local `legacy_shared_preferences_import_v2`
+marker is absent. Chart rows are inserted without overwriting existing PowerSync
+rows; family and account rows only fill missing records. The marker is written
+after the import succeeds. Then the app hydrates its synchronous in-memory
+compatibility cache from PowerSync and removes the old SharedPreferences copies
+of profiles, history, families, memberships, invites, and legacy snapshots.
+
+After cutover, PowerSync's local SQLite database is the durable source for
+chart and family data, whether or not the device is online. SharedPreferences
+is retained for device-only settings and authentication metadata such as
+theme, PIN, and session state. The cache exists for synchronous legacy service
+APIs; it is not another durable copy. The PowerSync database is cleared on
+sign-out to prevent a later account on the same device from seeing prior local
+rows. Anonymous sessions and their local data are discarded at startup.
+Sign-out is blocked until queued writes have uploaded; the user can sign
+back in to retry when connectivity returns.
+
+Legacy family import and subsequent writes are scoped to the signed-in user's
+active family. A family row is only eligible when its owner ID matches that
+user; member and invite writes require the corresponding active-family
+permissions. Unrelated or stale local family records are not uploaded under
+the current account.

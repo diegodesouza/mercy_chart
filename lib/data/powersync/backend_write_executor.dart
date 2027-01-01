@@ -6,7 +6,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 /// Abstracting this keeps the uploader testable without a live Supabase
 /// project.
 abstract interface class BackendWriteExecutor {
-  Future<void> insert(String table, Map<String, dynamic> values);
+  Future<void> insert(
+    String table,
+    Map<String, dynamic> values, {
+    String? onConflict,
+  });
 
   Future<void> update(
     String table,
@@ -26,8 +30,12 @@ class SupabaseWriteExecutor implements BackendWriteExecutor {
   final SupabaseClient _client;
 
   @override
-  Future<void> insert(String table, Map<String, dynamic> values) async {
-    await _client.from(table).upsert(values).select();
+  Future<void> insert(
+    String table,
+    Map<String, dynamic> values, {
+    String? onConflict,
+  }) async {
+    await _client.from(table).upsert(values, onConflict: onConflict).select();
   }
 
   @override

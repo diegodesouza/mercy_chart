@@ -97,7 +97,7 @@ class FamilyController extends Notifier<FamilyState> {
     }
     _reloadingFamily = true;
     try {
-      final changed = await powerSync.applyFamilyDataToLegacy(
+      final changed = await powerSync.hydrateFamilyCacheFromPowerSync(
         ref.read(storageServiceProvider),
       );
       if (!ref.mounted || !changed) {
@@ -176,7 +176,7 @@ class FamilyController extends Notifier<FamilyState> {
           createdBy: userId,
           now: ref.read(clockProvider)(),
         );
-        await powerSync.applyFamilyDataToLegacy(
+        await powerSync.hydrateFamilyCacheFromPowerSync(
           ref.read(storageServiceProvider),
         );
       } else {
@@ -221,11 +221,10 @@ class FamilyController extends Notifier<FamilyState> {
         );
         final storage = ref.read(storageServiceProvider);
         // SQLite already cleared any dissolved placeholder and updated the
-        // user's family link. Mirror both into the legacy cache before the
-        // chart reload resolves the active family.
-        await powerSync.applyAuthUsersToLegacy(storage);
-        await powerSync.applyFamilyDataToLegacy(storage);
-        await powerSync.applyPowerSyncDataToLegacy(storage);
+        // user's family link. Hydrate the in-memory cache before chart reload.
+        await powerSync.hydrateAuthUsersFromPowerSync(storage);
+        await powerSync.hydrateFamilyCacheFromPowerSync(storage);
+        await powerSync.hydrateChartCacheFromPowerSync(storage);
       } else {
         member = await _service.acceptInvite(code, userId);
         final family = _service.findFamily(member.familyId);
@@ -270,8 +269,8 @@ class FamilyController extends Notifier<FamilyState> {
           now: ref.read(clockProvider)(),
         );
         final storage = ref.read(storageServiceProvider);
-        await powerSync.applyAuthUsersToLegacy(storage);
-        await powerSync.applyFamilyDataToLegacy(storage);
+        await powerSync.hydrateAuthUsersFromPowerSync(storage);
+        await powerSync.hydrateFamilyCacheFromPowerSync(storage);
       } else {
         await _service.removeMember(family.id, userId, requesterId: actorId);
       }
@@ -288,6 +287,25 @@ class FamilyController extends Notifier<FamilyState> {
     final family = state.family;
     if (family == null) {
       return false;
+    }
+    final powerSync = ref.read(powerSyncServiceProvider);
+    if (powerSync != null) {
+      final storage = ref.read(storageServiceProvider);
+      final familyChanged = await powerSync.hydrateFamilyCacheFromPowerSync(
+        storage,
+      );
+      final chartChanged = await powerSync.hydrateChartCacheFromPowerSync(
+        storage,
+        familyId: family.id,
+      );
+      final changed = familyChanged || chartChanged;
+      if (changed) {
+        await ref
+            .read(chartControllerProvider.notifier)
+            .refreshAndCheckResets();
+        refresh();
+      }
+      return changed;
     }
     final synced = await _service.syncFamilyDataToLocal(family.id);
     if (synced) {

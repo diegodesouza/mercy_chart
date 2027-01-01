@@ -349,7 +349,7 @@ void main() {
 
   group('MC-036/037/038 UI', () {
     testWidgets(
-      'auth screen validates 8-char password, confirm, offline mode',
+      'auth screen validates password and does not offer unauthenticated access',
       (WidgetTester tester) async {
         tester.view.physicalSize = const Size(1000, 900);
         tester.view.devicePixelRatio = 1.0;
@@ -367,14 +367,17 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Sign In / Create Account'));
-        await tester.pumpAndSettle();
 
         expect(find.text('Sign In'), findsOneWidget);
         expect(find.text('Sign Up'), findsOneWidget);
+        expect(find.text('Welcome to Mercy Chart'), findsOneWidget);
+        expect(
+          find.text('A calm, positive way to encourage good choices.'),
+          findsOneWidget,
+        );
         expect(find.text('Continue with Google'), findsOneWidget);
         expect(find.text('Continue with Apple'), findsOneWidget);
-        expect(find.text('Use offline mode'), findsOneWidget);
+        expect(find.text('Use offline mode'), findsNothing);
 
         await tester.enterText(
           find.byKey(const ValueKey('auth_email_field')),
@@ -407,8 +410,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('Passwords do not match'), findsOneWidget);
 
-        await tester.tap(find.text('Use offline mode'));
-        await tester.pumpAndSettle();
         expect(find.text('Welcome to Mercy Chart'), findsOneWidget);
         expect(storage.loadAuthUsers(), isEmpty);
       },

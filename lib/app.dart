@@ -2,8 +2,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'domain/models/family_invite.dart';
+import 'ui/core/state/auth_controller.dart';
 import 'ui/core/state/chart_controller.dart';
 import 'ui/core/theme/app_theme.dart';
+import 'ui/features/auth/views/auth_screen.dart';
 import 'ui/features/chart/views/chart_screen.dart';
 import 'ui/features/family/views/invite_accept_screen.dart';
 
@@ -30,9 +32,28 @@ class MercyChartApp extends ConsumerWidget {
       theme: AppTheme.light(),
       darkTheme: AppTheme.dark(),
       themeMode: themeMode,
-      home: inviteCode != null
-          ? InviteAcceptScreen(initialCode: inviteCode)
-          : const ChartScreen(),
+      home: _AuthGate(pendingInviteCode: inviteCode),
     );
+  }
+}
+
+class _AuthGate extends ConsumerWidget {
+  const _AuthGate({this.pendingInviteCode});
+
+  final String? pendingInviteCode;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final authState = ref.watch(authControllerProvider);
+    if (!authState.isInitialized) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (!authState.isSignedIn) {
+      return AuthScreen(pendingInviteCode: pendingInviteCode);
+    }
+    if (pendingInviteCode case final code?) {
+      return InviteAcceptScreen(initialCode: code);
+    }
+    return const ChartScreen();
   }
 }

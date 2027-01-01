@@ -5,6 +5,7 @@ import 'package:mercy_chart/data/services/storage_service.dart';
 import 'package:mercy_chart/domain/models/child_profile.dart';
 import 'package:mercy_chart/domain/models/prize_config.dart';
 import 'package:mercy_chart/domain/models/reset_frequency.dart';
+import 'package:mercy_chart/domain/services/auth_service.dart';
 import 'package:mercy_chart/domain/services/chart_service.dart';
 import 'package:mercy_chart/ui/core/state/chart_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -164,6 +165,19 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
+      await AuthService(storageService: storage)
+          .signUp('parent@example.com', 'password123');
+      final child = ChildProfile(
+        id: 'sample-child',
+        name: 'Maya',
+        avatarEmoji: '🌟',
+        avatarColorValue: 0xFF2D7D6F,
+        prizes: const [dailyPrize, weeklyPrize, pausedWeeklyPrize],
+        resetFrequency: ResetFrequency.daily,
+        lastResetAt: now,
+      );
+      await storage.saveProfiles([child]);
+      await storage.saveActiveChildId(child.id);
 
       await tester.pumpWidget(
         ProviderScope(
@@ -174,9 +188,6 @@ void main() {
           child: const MercyChartApp(),
         ),
       );
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Start With Sample Chart'));
       await tester.pumpAndSettle();
 
       expect(find.text('Ice cream treat'), findsOneWidget);

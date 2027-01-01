@@ -2,6 +2,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../../domain/services/auth_service.dart';
+
 import '../../../../domain/presets.dart';
 import '../../../../domain/services/family_service.dart';
 import '../../../../domain/services/pin_service.dart';
@@ -393,18 +395,23 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                                 const SizedBox(height: 14),
                                 OutlinedButton.icon(
                                   onPressed: () async {
-                                    await ref
-                                        .read(authControllerProvider.notifier)
-                                        .signOut();
-                                    if (context.mounted) {
-                                      ScaffoldMessenger.of(context)
-                                          .showSnackBar(
-                                            const SnackBar(
-                                              content: Text(
-                                                'Signed out of parent account.',
+                                    try {
+                                      await ref
+                                          .read(authControllerProvider.notifier)
+                                          .signOut();
+                                      if (context.mounted) {
+                                        Navigator.of(context)
+                                            .popUntil((route) => route.isFirst);
+                                      }
+                                    } on AuthException catch (error) {
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context)
+                                            .showSnackBar(
+                                              SnackBar(
+                                                content: Text(error.message),
                                               ),
-                                            ),
-                                          );
+                                            );
+                                      }
                                     }
                                   },
                                   icon: const Icon(Icons.logout_rounded),

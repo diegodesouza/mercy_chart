@@ -1,81 +1,135 @@
-# MC-042 — PowerSync Sync Streams configuration (edition 3).
+# yaml-language-server: $schema=https://unpkg.com/@powersync/service-schema@latest/json-schema/powersync-config.json
 #
-# Deploy this file with the PowerSync CLI / Dashboard (Sync Streams → Deploy).
-# Client Auth must be set to "Use Supabase Auth" so auth.user_id() resolves
-# from the Supabase JWT verified against the project's JWKS endpoint.
+# PowerSync Sync Streams Configuration
+# https://docs.powersync.com/sync/streams/overview
 #
-# One auto-subscribed stream replicates exactly the rows belonging to the
-# signed-in user's family. Every device receives only its own family's data.
+# Note that changes to this file are not watched automatically.
+# The service needs to be restarted or redeployed for changes to take effect.
 
 config:
   edition: 3
 
 streams:
-  family_data:
+  # =============================
+  # families - User's owned or joined families (auto-synced)
+  # =============================
+  families:
     auto_subscribe: true
-    queries:
-      # 1. The user's own family (owner fallback + membership join).
-      - >-
-        SELECT * FROM families
-        WHERE owner_id = auth.user_id()
-           OR id IN (
-             SELECT family_id FROM family_members
-             WHERE user_id = auth.user_id()
-           )
-
-      # 2. Every member of the user's family.
-      - >-
-        SELECT * FROM family_members
-        WHERE family_id IN (
-          SELECT family_id FROM family_members
-          WHERE user_id = auth.user_id()
-        )
-
-      # 3. Children in the user's family.
-      - >-
-        SELECT * FROM children
-        WHERE family_id IN (
-          SELECT family_id FROM family_members
-          WHERE user_id = auth.user_id()
-        )
-
-      # 4. Prizes for those children.
-      - >-
-        SELECT * FROM prizes
-        WHERE child_id IN (
-          SELECT id FROM children
-          WHERE family_id IN (
+    query: |
+      SELECT id, name, owner_id, created_at
+      FROM families
+      WHERE auth.parameter('is_anonymous') = false
+        AND (
+          owner_id = auth.user_id()
+          OR id IN (
             SELECT family_id FROM family_members
             WHERE user_id = auth.user_id()
           )
         )
 
-      # 5. X mark history for those children.
-      - >-
-        SELECT * FROM x_marks
-        WHERE child_id IN (
+  # =============================
+  # family_members - Members of user's families
+  # =============================
+  family_members:
+    auto_subscribe: true
+    query: |
+      SELECT * FROM family_members fm
+      WHERE auth.parameter('is_anonymous') = false
+        AND family_id IN (
+          SELECT id FROM families
+          WHERE owner_id = auth.user_id()
+            OR id IN (
+              SELECT family_id FROM family_members
+              WHERE user_id = auth.user_id()
+            )
+        )
+
+  # =============================
+  # children - Children in user's families
+  # =============================
+  children:
+    auto_subscribe: true
+    query: |
+      SELECT * FROM children c
+      WHERE auth.parameter('is_anonymous') = false
+        AND family_id IN (
+          SELECT id FROM families
+          WHERE owner_id = auth.user_id()
+            OR id IN (
+              SELECT family_id FROM family_members
+              WHERE user_id = auth.user_id()
+            )
+        )
+
+  # =============================
+  # prizes - Prizes given to children
+  # =============================
+  prizes:
+    auto_subscribe: true
+    query: |
+      SELECT * FROM prizes p
+      WHERE auth.parameter('is_anonymous') = false
+        AND child_id IN (
           SELECT id FROM children
           WHERE family_id IN (
-            SELECT family_id FROM family_members
-            WHERE user_id = auth.user_id()
+            SELECT id FROM families
+            WHERE owner_id = auth.user_id()
+              OR id IN (
+                SELECT family_id FROM family_members
+                WHERE user_id = auth.user_id()
+              )
           )
         )
 
-      # 6. Current chart state for those children.
-      - >-
-        SELECT * FROM chart_state
-        WHERE child_id IN (
+  # =============================
+  # x_marks - Activity tracking for children
+  # =============================
+  x_marks:
+    auto_subscribe: true
+    query: |
+      SELECT * FROM x_marks xm
+      WHERE auth.parameter('is_anonymous') = false
+        AND child_id IN (
           SELECT id FROM children
           WHERE family_id IN (
-            SELECT family_id FROM family_members
-            WHERE user_id = auth.user_id()
+            SELECT id FROM families
+            WHERE owner_id = auth.user_id()
+              OR id IN (
+                SELECT family_id FROM family_members
+                WHERE user_id = auth.user_id()
+              )
           )
         )
 
-      # 7. Invites for the user's family.
-      - >-
-        SELECT * FROM invites
-        WHERE family_id IN (
+  # =============================
+  # chart_state - User's chart data
+  # =============================
+  chart_state:
+    auto_subscribe: true
+    query: |
+      SELECT * FROM chart_state cs
+      WHERE auth.parameter('is_anonymous') = false
+        AND child_id IN (
+          SELECT id FROM children
+          WHERE family_id IN (
+            SELECT id FROM families
+            WHERE owner_id = auth.user_id()
+              OR id IN (
+                SELECT family_id FROM family_members
+                WHERE user_id = auth.user_id()
+              )
+          )
+        )
+
+  # =============================
+  # invites - Family invites for user
+  # =============================
+  invites:
+    auto_subscribe: true
+    query: |
+      SELECT * FROM invites i
+      WHERE auth.parameter('is_anonymous') = false
+        AND family_id IN (
           SELECT family_id FROM family_members
           WHERE user_id = auth.user_id()
         )

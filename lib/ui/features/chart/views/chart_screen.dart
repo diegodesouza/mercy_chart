@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../../domain/models/child_profile.dart';
 import '../../../../domain/models/prize_config.dart';
-import '../../../../domain/models/reset_frequency.dart';
 import '../../../../domain/models/x_mark.dart';
 import '../../../core/state/chart_controller.dart';
 import '../../auth/views/auth_screen.dart';
@@ -104,11 +103,7 @@ class ChartScreen extends ConsumerWidget {
         child: !state.isInitialized
             ? const Center(child: CircularProgressIndicator())
             : activeChild == null
-            ? _EmptyWelcomeView(
-                onCreateProfile: () => _openSetup(context, ref),
-                onCreateSample: () => _createSampleChart(ref),
-                onOpenAccount: () => _openAccount(context),
-              )
+            ? _EmptyWelcomeView(onAddChild: () => _openSetup(context, ref))
             : _ActiveChartBody(
                 profiles: state.profiles,
                 activeChild: activeChild,
@@ -196,37 +191,6 @@ class ChartScreen extends ConsumerWidget {
   Future<void> _openSettings(BuildContext context) {
     return Navigator.of(context)
         .push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
-  }
-
-  Future<void> _createSampleChart(WidgetRef ref) async {
-    await ref
-        .read(chartControllerProvider.notifier)
-        .addChild(
-          name: 'Maya',
-          avatarEmoji: '🌟',
-          avatarColorValue: 0xFF2D7D6F,
-          prizes: const [
-            PrizeConfig(
-              id: '00000000-0000-4000-8000-000000000201',
-              name: 'Ice cream treat',
-              emoji: '🍦',
-              category: PrizeCategory.treat,
-              colorValue: 0xFFE09132,
-              period: PrizePeriod.daily,
-              isActive: true,
-            ),
-            PrizeConfig(
-              id: '00000000-0000-4000-8000-000000000202',
-              name: 'Family movie night',
-              emoji: '🎬',
-              category: PrizeCategory.outing,
-              colorValue: 0xFF7A68A6,
-              period: PrizePeriod.weekly,
-              isActive: true,
-            ),
-          ],
-          resetFrequency: ResetFrequency.daily,
-        );
   }
 
   Future<void> _handlePlaceX(
@@ -736,15 +700,9 @@ class _CalmReminderStrip extends StatelessWidget {
 }
 
 class _EmptyWelcomeView extends StatelessWidget {
-  const _EmptyWelcomeView({
-    required this.onCreateProfile,
-    required this.onCreateSample,
-    required this.onOpenAccount,
-  });
+  const _EmptyWelcomeView({required this.onAddChild});
 
-  final VoidCallback onCreateProfile;
-  final VoidCallback onCreateSample;
-  final VoidCallback onOpenAccount;
+  final VoidCallback onAddChild;
 
   @override
   Widget build(BuildContext context) {
@@ -780,36 +738,18 @@ class _EmptyWelcomeView extends StatelessWidget {
                   ),
                   const SizedBox(height: 10),
                   Text(
-                    'A calm, positive way to encourage listening and good choices. '
-                    'Three boxes give clear boundaries: avoid 3 Xs to earn the prize.',
+                    'A calm, positive way to encourage good choices.',
                     style: theme.textTheme.bodyLarge?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                     ),
                     textAlign: TextAlign.center,
                   ),
                   const SizedBox(height: 24),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: onCreateProfile,
-                      icon: const Icon(Icons.add_rounded),
-                      label: const Text('Set Up Your First Chart'),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: onCreateSample,
-                      icon: const Icon(Icons.auto_awesome_outlined),
-                      label: const Text('Start With Sample Chart'),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextButton.icon(
-                    onPressed: onOpenAccount,
-                    icon: const Icon(Icons.account_circle_outlined),
-                    label: const Text('Sign In / Create Account'),
+                  FilledButton.icon(
+                    key: const ValueKey('empty_chart_add_child_button'),
+                    onPressed: onAddChild,
+                    icon: const Icon(Icons.person_add_alt_1_rounded),
+                    label: const Text('Add your first child'),
                   ),
                 ],
               ),

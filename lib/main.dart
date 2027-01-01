@@ -3,6 +3,7 @@ import 'dart:developer' as developer;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'app.dart';
 import 'data/powersync/app_config.dart';
@@ -16,9 +17,8 @@ Future<void> main() async {
   final prefs = await SharedPreferences.getInstance();
   final storageService = StorageService(prefs);
 
-  // Initialize the singleton PowerSync database (documents directory) and
-  // migrate legacy SharedPreferences data once. When cloud configuration is
-  // absent the database still opens and all reads/writes remain local.
+  // Initialize PowerSync as the durable local store and import any legacy
+  // SharedPreferences app data once. Without cloud credentials it stays local.
   final appConfig = AppConfig.fromEnvironment();
   developer.log(
     'Startup config: $appConfig '
@@ -27,11 +27,37 @@ Future<void> main() async {
     name: 'MercyChart.PowerSync',
   );
 
-  PowerSyncService? powerSyncService;
+  if (!appConfig.isCloudEnabled) {
+    throw StateError(
+      'Supabase Auth and PowerSync must be configured to use Mercy Chart. '
+      'Run with --dart-define-from-file=.client.env.',
+    );
+  }
+
+  SupabaseClient? supabaseClient;
+  try {
+    await Supabase.initialize(
+      url: appConfig.supabaseUrl,
+      publishableKey: appConfig.supabasePublishableKey,
+    );
+    supabaseClient = Supabase.instance.client;
+  } on Exception catch (error, stackTrace) {
+    developer.log(
+      'Supabase Auth initialization failed; refusing to run without account authentication.',
+      name: 'MercyChart.Auth',
+      error: error,
+      stackTrace: stackTrace,
+    );
+    rethrow;
+  }
+
+  final PowerSyncService powerSyncService;
   try {
     powerSyncService = await PowerSyncService.open(
       config: appConfig,
       legacyStorage: storageService,
+      supabaseClient: supabaseClient,
+      initializeSupabase: false,
     );
     developer.log(
       'PowerSync initialized '
@@ -42,16 +68,19 @@ Future<void> main() async {
     );
   } on Object catch (error, stackTrace) {
     developer.log(
-      'PowerSync initialization failed; falling back to local storage.',
+      'PowerSync initialization failed; refusing to run without its local database.',
       name: 'MercyChart.PowerSync',
       error: error,
       stackTrace: stackTrace,
     );
+    rethrow;
   }
 
   runApp(
     ProviderScope(
       overrides: [
+        appConfigProvider.overrideWithValue(appConfig),
+        supabaseClientProvider.overrideWithValue(supabaseClient),
         storageServiceProvider.overrideWithValue(storageService),
         powerSyncServiceProvider.overrideWithValue(powerSyncService),
       ],

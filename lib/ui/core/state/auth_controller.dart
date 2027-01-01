@@ -53,11 +53,14 @@ class AuthState {
 }
 
 final authServiceProvider = Provider<AuthService>((ref) {
-  final client = ref.watch(powerSyncServiceProvider)?.supabaseClient;
+  final client =
+      ref.watch(supabaseClientProvider) ??
+      ref.watch(powerSyncServiceProvider)?.supabaseClient;
   return AuthService(
     storageService: ref.watch(storageServiceProvider),
     clock: ref.watch(clockProvider),
     remoteAuth: client != null ? SupabaseAuthGateway(client) : null,
+    requireRemoteAuth: ref.watch(appConfigProvider).hasSupabase,
   );
 });
 
@@ -76,18 +79,34 @@ class AuthController extends Notifier<AuthState> {
       return const AuthState(isInitialized: true);
     }
     // Restored sessions reconnect PowerSync once the provider graph is ready.
-    Future<void>.microtask(() => _notifyPowerSyncSignedIn(stored));
+    Future<void>.microtask(
+      () => _notifyPowerSyncSignedIn(stored, repairOwnerMembership: true),
+    );
     return _fromSession(stored);
   }
 
-  Future<void> _notifyPowerSyncSignedIn(AuthSession session) async {
+  Future<void> _notifyPowerSyncSignedIn(
+    AuthSession session, {
+    bool repairOwnerMembership = false,
+  }) async {
     final powerSync = ref.read(powerSyncServiceProvider);
     if (powerSync == null) {
       return;
     }
     try {
+      if (repairOwnerMembership) {
+        final restoredSession = await _service.ensureOwnerMembership(session);
+        if (restoredSession.family.id != session.family.id) {
+          session = restoredSession;
+          state = _fromSession(session);
+        }
+      }
       await powerSync.onSignedIn(
         userId: session.user.id,
+        familyId: session.family.id,
+        ownerFamilyId: session.family.ownerUserId == session.user.id
+            ? session.family.id
+            : null,
         email: session.user.email,
         accessToken: session.token,
       );
@@ -127,15 +146,26 @@ class AuthController extends Notifier<AuthState> {
   }
 
   Future<void> signOut() async {
-    await _service.clearSession();
     final powerSync = ref.read(powerSyncServiceProvider);
+    if (powerSync != null && await powerSync.pendingUploadCount() > 0) {
+      throw const AuthException(
+        'Sync your pending changes before signing out so they stay with this account.',
+      );
+    }
     if (powerSync != null) {
       try {
         await powerSync.onSignedOut();
-      } on Object {
-        // Local signed-out state still wins even if disconnect fails.
+      } on StateError catch (error) {
+        throw AuthException(error.message);
+      } on Exception catch (error) {
+        throw AuthException(
+          'Could not securely clear local account data: $error',
+        );
       }
     }
+    ref.read(storageServiceProvider).clearPowerSyncAccountCache();
+    await ref.read(chartControllerProvider.notifier).refreshAndCheckResets();
+    await _service.clearSession();
     state = const AuthState(isInitialized: true);
   }
 

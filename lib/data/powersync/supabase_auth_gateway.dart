@@ -1,5 +1,6 @@
 import 'package:supabase_flutter/supabase_flutter.dart' as sb;
 
+import '../../domain/models/family.dart';
 import '../../domain/models/user_account.dart';
 import '../../domain/services/auth_service.dart'
     show AuthException, RemoteAuthGateway, RemoteAuthSession;
@@ -14,7 +15,10 @@ class SupabaseAuthGateway implements RemoteAuthGateway {
   RemoteAuthSession? get currentSession {
     final session = _client.auth.currentSession;
     final user = _client.auth.currentUser ?? session?.user;
-    if (session == null || user == null || session.isExpired) {
+    if (session == null ||
+        user == null ||
+        user.isAnonymous ||
+        session.isExpired) {
       return null;
     }
     return _toRemoteSession(user, session);
@@ -93,6 +97,42 @@ class SupabaseAuthGateway implements RemoteAuthGateway {
   }
 
   @override
+  Future<List<Family>> getOwnedFamilies(String userId) async {
+    try {
+      final rows = await _client
+          .from('families')
+          .select('id, name, owner_id, created_at')
+          .eq('owner_id', userId)
+          .limit(2);
+      return rows
+          .map((row) {
+            final id = row['id'] as String?;
+            final ownerId = row['owner_id'] as String?;
+            final createdAtRaw = row['created_at'] as String?;
+            final createdAt = createdAtRaw == null
+                ? null
+                : DateTime.tryParse(createdAtRaw);
+            if (id == null || ownerId == null || createdAt == null) {
+              throw const AuthException(
+                'Supabase returned an incomplete family record.',
+              );
+            }
+            return Family(
+              id: id,
+              name: row['name'] as String?,
+              ownerId: ownerId,
+              createdAt: createdAt,
+            );
+          })
+          .toList(growable: false);
+    } on sb.PostgrestException catch (error) {
+      throw AuthException(
+        'Could not load your Supabase family: ${error.message}',
+      );
+    }
+  }
+
+  @override
   Future<void> signOut() async {
     try {
       await _client.auth.signOut();
@@ -114,6 +154,7 @@ class SupabaseAuthGateway implements RemoteAuthGateway {
       email: user.email ?? '',
       accessToken: session.accessToken,
       expiresAt: expiresAt,
+      isAnonymous: user.isAnonymous,
     );
   }
 }

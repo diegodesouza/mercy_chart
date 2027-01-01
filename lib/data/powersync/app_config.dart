@@ -2,8 +2,8 @@ import 'package:flutter/foundation.dart';
 
 /// Build-time configuration for Supabase and PowerSync Cloud.
 ///
-/// Values are supplied with `--dart-define`; when they are absent the app runs
-/// fully offline and never calls `db.connect()`.
+/// Values are supplied with `--dart-define`; Supabase Auth is required to
+/// launch the app, while PowerSync connectivity may be temporarily offline.
 @immutable
 class AppConfig {
   const AppConfig({

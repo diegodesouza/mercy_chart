@@ -30,8 +30,10 @@ class LoadedChartData {
   bool get needsPersist => profilesChanged || activeChildIdChanged;
 }
 
-/// Single source of truth for Mercy Chart profiles, active selection, and
-/// theme preferences.
+/// Synchronous chart-data repository over the app's local cache.
+///
+/// In the application, PowerSync hydrates and persists the chart data behind
+/// this compatibility cache; standalone tests can use SharedPreferences.
 class ChartRepository {
   ChartRepository({
     required StorageService storageService,

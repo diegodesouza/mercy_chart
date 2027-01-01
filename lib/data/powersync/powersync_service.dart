@@ -75,10 +75,19 @@ class PowerSyncService {
         if (userId != null) {
           _signedIn = true;
           _currentUserId = userId;
-          await _connect();
+          await _refreshSyncIndicator();
         }
       } else if (event == AuthChangeEvent.signedOut) {
-        await onSignedOut();
+        try {
+          await onSignedOut();
+        } on Object catch (error, stackTrace) {
+          developer.log(
+            'PowerSync sign-out cleanup failed.',
+            name: 'MercyChart.PowerSync',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }
       } else if (event == AuthChangeEvent.tokenRefreshed) {
         _authenticator?.clearCachedToken();
       }
@@ -87,6 +96,8 @@ class PowerSyncService {
 
   static const Uuid _uuid = Uuid();
   static const String inviteCodeAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  static const String _legacyImportKey = 'legacy_shared_preferences_import_v2';
+  static const String _legacyImportCompleteValue = 'complete';
   static final Random _random = Random.secure();
 
   final PowerSyncDatabase database;
@@ -104,6 +115,7 @@ class PowerSyncService {
   bool _signedIn = false;
   bool _connecting = false;
   String? _currentUserId;
+  String? _signedInFamilyId;
   int _pendingChanges = 0;
   Timer? _syncRefreshTimer;
 
@@ -111,7 +123,7 @@ class PowerSyncService {
   final Map<String, Set<String>> _knownPrizeIdsByChild = {};
   final Map<String, Set<String>> _knownMarkKeysByFamily = {};
   final Set<String> _knownMemberKeys = {};
-  final Set<String> _knownInviteCodes = {};
+  final Map<String, String> _knownInviteFamilyByCode = {};
   final Set<String> _knownFamilyIds = {};
   final Set<String> _knownUserIds = {};
 
@@ -119,13 +131,15 @@ class PowerSyncService {
   bool _mirroring = false;
   bool _applyingRemoteData = false;
   bool _disposed = false;
+  Future<void>? _signedOutCleanup;
 
   // ---------------------------------------------------------------------------
   // Construction / lifecycle
   // ---------------------------------------------------------------------------
 
-  /// Opens the database, initializes Supabase when configured, migrates legacy
-  /// data and starts mirroring changes from [legacyStorage].
+  /// Opens the database, initializes Supabase when configured, imports legacy
+  /// data once, and hydrates [legacyStorage] as an in-memory compatibility
+  /// cache backed by PowerSync.
   static Future<PowerSyncService> open({
     AppConfig config = const AppConfig(),
     StorageService? legacyStorage,
@@ -158,6 +172,27 @@ class PowerSyncService {
     final database = PowerSyncDatabase(schema: mercyChartSchema, path: path);
     await database.initialize();
 
+    final initialSession = client?.auth.currentSession;
+    if (initialSession?.user.isAnonymous == true) {
+      await database.disconnectAndClear();
+      await legacyStorage?.discardAnonymousAccountData();
+      final authClient = client;
+      if (authClient == null) {
+        throw StateError('Supabase Auth client is unavailable.');
+      }
+      try {
+        await authClient.auth.signOut();
+      } on Exception catch (error, stackTrace) {
+        developer.log(
+          'Could not end the anonymous Supabase session.',
+          name: 'MercyChart.Auth',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        rethrow;
+      }
+    }
+
     final service = PowerSyncService._(
       database: database,
       config: config,
@@ -165,18 +200,29 @@ class PowerSyncService {
     );
 
     if (legacyStorage != null) {
-      await service.migrateFromLegacy(legacyStorage);
-      service._seedKnownFromLegacy(legacyStorage);
-      await service._bootstrapFromLegacy(legacyStorage);
+      if (!await service._legacyImportComplete()) {
+        await service.migrateFromLegacy(legacyStorage, force: true);
+        await service._mirrorFamilyData(legacyStorage, preserveExisting: true);
+        await service._mirrorAuthUsers(legacyStorage, preserveExisting: true);
+        await service._mirrorPreferences(legacyStorage);
+        await service._markLegacyImportComplete();
+      }
+
       legacyStorage.setChangeListener(service._handleLegacyStorageChanged);
-      await service.applyPowerSyncDataToLegacy(legacyStorage);
+      await service.hydrateAuthUsersFromPowerSync(legacyStorage);
+      await service.hydrateFamilyCacheFromPowerSync(legacyStorage);
+      await service.hydrateChartCacheFromPowerSync(legacyStorage, force: true);
+      legacyStorage.usePowerSyncAsSourceOfTruth();
+      service._seedKnownFromLegacy(legacyStorage);
+      await legacyStorage.clearLegacySyncedData();
     }
 
-    final initialSession = client?.auth.currentSession;
-    if (service.isCloudConfigured && initialSession != null) {
+    final signedInSession = client?.auth.currentSession;
+    if (service.isCloudConfigured &&
+        signedInSession != null &&
+        !signedInSession.user.isAnonymous) {
       service._signedIn = true;
-      service._currentUserId = initialSession.user.id;
-      unawaited(service._connect());
+      service._currentUserId = signedInSession.user.id;
     }
 
     return service;
@@ -221,18 +267,74 @@ class PowerSyncService {
   /// offline-first and accumulates uploads until cloud mode is available.
   Future<void> onSignedIn({
     required String userId,
+    String? familyId,
+    String? ownerFamilyId,
     String? email,
     String? accessToken,
   }) async {
     _signedIn = true;
     _currentUserId = userId;
+    _signedInFamilyId = familyId;
     await _refreshSyncIndicator();
 
     if (!isCloudConfigured) {
       return _emitSyncIndicator();
     }
 
+    if (ownerFamilyId != null) {
+      try {
+        await _ensureRemoteOwnerMembership(userId, ownerFamilyId);
+      } on Exception catch (error, stackTrace) {
+        developer.log(
+          'Could not ensure owner membership before PowerSync connect.',
+          name: 'MercyChart.PowerSync',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        rethrow;
+      }
+    }
+
     await _connect();
+  }
+
+  Future<void> _ensureRemoteOwnerMembership(
+    String userId,
+    String familyId,
+  ) async {
+    final client = _supabase;
+    if (client == null || client.auth.currentSession == null) {
+      throw Exception('Supabase session is required to repair family access.');
+    }
+
+    final existing = await client
+        .from('family_members')
+        .select('id')
+        .eq('family_id', familyId)
+        .eq('user_id', userId)
+        .maybeSingle();
+    if (existing != null) {
+      return;
+    }
+
+    final localMembers = await database.getAll(
+      'SELECT id, joined_at FROM family_members '
+      'WHERE family_id = ? AND user_id = ? LIMIT 1',
+      [familyId, userId],
+    );
+    if (localMembers.isEmpty) {
+      throw Exception(
+        'Owner membership was not mirrored into the local PowerSync database.',
+      );
+    }
+
+    await client.from('family_members').insert({
+      'id': localMembers.first['id'],
+      'family_id': familyId,
+      'user_id': userId,
+      'role': 'owner',
+      'joined_at': localMembers.first['joined_at'],
+    });
   }
 
   Future<void> _connect() async {
@@ -246,11 +348,10 @@ class PowerSyncService {
     }
 
     final client = _supabase;
-    if (client == null || client.auth.currentSession == null) {
+    final session = client?.auth.currentSession;
+    if (client == null || session == null || session.user.isAnonymous) {
       developer.log(
-        'Skipping PowerSync connect: '
-        'supabaseClient=${client != null}, '
-        'hasSession=${client?.auth.currentSession != null}',
+        'Skipping PowerSync connect: a permanent Supabase Auth session is required.',
         name: 'MercyChart.PowerSync',
       );
       return _emitSyncIndicator();
@@ -285,19 +386,37 @@ class PowerSyncService {
     }
   }
 
-  /// Disconnects PowerSync when the parent signs out. Local data remains.
-  Future<void> onSignedOut() async {
-    _signedIn = false;
-    _currentUserId = null;
-    _authenticator = null;
-    try {
-      await database.disconnect();
-    } on Object catch (error) {
-      developer.log(
-        'PowerSync disconnect failed: $error',
-        name: 'MercyChart.PowerSync',
+  /// Disconnects and clears account data when the parent signs out.
+  ///
+  /// Pending writes prevent cleanup so they cannot be uploaded under another
+  /// account or silently discarded.
+  Future<void> onSignedOut() {
+    final existingCleanup = _signedOutCleanup;
+    if (existingCleanup != null) {
+      return existingCleanup;
+    }
+    final cleanup = _performSignedOut();
+    _signedOutCleanup = cleanup;
+    return cleanup.whenComplete(() {
+      if (identical(_signedOutCleanup, cleanup)) {
+        _signedOutCleanup = null;
+      }
+    });
+  }
+
+  Future<void> _performSignedOut() async {
+    final pending = await pendingUploadCount();
+    if (pending > 0) {
+      throw StateError(
+        'Cannot clear PowerSync account data while $pending changes are pending upload.',
       );
     }
+
+    _signedIn = false;
+    _currentUserId = null;
+    _signedInFamilyId = null;
+    _authenticator = null;
+    await database.disconnectAndClear();
     _lastSyncStatus = null;
     _pendingChanges = 0;
     _emitSyncIndicator();
@@ -652,6 +771,12 @@ class PowerSyncService {
   String _resolveActiveFamilyId(StorageService storage) {
     final userId = storage.loadCurrentUserId();
     if (userId != null) {
+      final signedInFamilyId = _signedInFamilyId;
+      if (_currentUserId == userId &&
+          signedInFamilyId != null &&
+          signedInFamilyId.isNotEmpty) {
+        return signedInFamilyId;
+      }
       for (final user in storage.loadAuthUsers()) {
         if (user.id == userId && user.familyId.isNotEmpty) {
           return user.familyId;
@@ -661,9 +786,107 @@ class PowerSyncService {
     return localOfflineFamilyId;
   }
 
+  bool _isCurrentUserOwner(StorageService storage) {
+    final userId = storage.loadCurrentUserId();
+    if (userId == null) {
+      return false;
+    }
+    final familyId = _resolveActiveFamilyId(storage);
+    return storage.loadFamilyMembers().any(
+      (member) =>
+          member.familyId == familyId &&
+          member.userId == userId &&
+          member.isOwner,
+    );
+  }
+
+  String? _currentFamilyId(StorageService storage) {
+    if (storage.loadCurrentUserId() == null) {
+      return null;
+    }
+    return _resolveActiveFamilyId(storage);
+  }
+
+  List<Family> _familiesToMirror(StorageService storage) {
+    final userId = storage.loadCurrentUserId();
+    final familyId = _currentFamilyId(storage);
+    if (userId == null || familyId == null) {
+      return const [];
+    }
+    return storage
+        .loadFamilies()
+        .where(
+          (family) => family.id == familyId && family.ownerUserId == userId,
+        )
+        .toList(growable: false);
+  }
+
+  List<FamilyMember> _familyMembersToMirror(StorageService storage) {
+    final userId = storage.loadCurrentUserId();
+    final familyId = _currentFamilyId(storage);
+    if (userId == null || familyId == null) {
+      return const [];
+    }
+    final isOwner = _isCurrentUserOwner(storage);
+    return storage
+        .loadFamilyMembers()
+        .where(
+          (member) =>
+              member.familyId == familyId &&
+              (isOwner || member.userId == userId),
+        )
+        .toList(growable: false);
+  }
+
+  List<FamilyInvite> _familyInvitesToMirror(StorageService storage) {
+    final familyId = _currentFamilyId(storage);
+    if (familyId == null || !_isCurrentUserOwner(storage)) {
+      return const [];
+    }
+    return storage
+        .loadFamilyInvites()
+        .where((invite) => invite.familyId == familyId)
+        .toList(growable: false);
+  }
+
+  String _memberKey(FamilyMember member) =>
+      '${member.familyId}|${member.userId}';
+
   // ---------------------------------------------------------------------------
   // MC-046 — local-first write path
   // ---------------------------------------------------------------------------
+
+  /// Creates a child and its chart rows directly in the PowerSync database.
+  Future<void> createChild(ChildProfile profile) async {
+    final userId = _currentUserId;
+    final familyId = _signedInFamilyId;
+    if (!_signedIn || userId == null || familyId == null || familyId.isEmpty) {
+      throw StateError('A signed-in family is required to create a child.');
+    }
+
+    await database.writeTransaction((tx) async {
+      await _upsertChildProfile(tx, profile, familyId: familyId);
+      for (final mark in profile.xMarks) {
+        if (mark.childId == profile.id) {
+          await _upsertMark(tx, mark, createdBy: userId);
+        }
+      }
+      await _putLocalPreference(tx, 'active_child_id', profile.id);
+    });
+
+    _knownChildIdsByFamily.putIfAbsent(familyId, () => {}).add(profile.id);
+    _knownPrizeIdsByChild[profile.id] = profile.prizes
+        .map((prize) => prize.id)
+        .toSet();
+    _knownMarkKeysByFamily
+        .putIfAbsent(familyId, () => {})
+        .addAll(
+          profile.xMarks
+              .where((mark) => mark.childId == profile.id)
+              .map((mark) => _markKey(mark.childId, mark.timestamp)),
+        );
+    _scheduleSyncStateRefresh();
+  }
 
   /// Places one X mark for [childId] in a single local transaction.
   Future<bool> placeX(
@@ -949,6 +1172,9 @@ class PowerSyncService {
         joinedAt: clock,
       );
     });
+    if (_currentUserId == userId) {
+      _signedInFamilyId = result.familyId;
+    }
     _scheduleSyncStateRefresh();
     return result;
   }
@@ -1063,15 +1289,16 @@ class PowerSyncService {
   void _seedKnownFromLegacy(StorageService storage) {
     _knownFamilyIds
       ..clear()
-      ..addAll(storage.loadFamilies().map((f) => f.id));
+      ..addAll(_familiesToMirror(storage).map((f) => f.id));
     _knownMemberKeys
       ..clear()
-      ..addAll(
-        storage.loadFamilyMembers().map((m) => '${m.familyId}|${m.userId}'),
-      );
-    _knownInviteCodes
+      ..addAll(_familyMembersToMirror(storage).map(_memberKey));
+    _knownInviteFamilyByCode
       ..clear()
-      ..addAll(storage.loadFamilyInvites().map((i) => i.code));
+      ..addEntries(
+        _familyInvitesToMirror(storage)
+            .map((invite) => MapEntry(invite.code, invite.familyId)),
+      );
     _knownUserIds
       ..clear()
       ..addAll(storage.loadAuthUsers().map((u) => u.id));
@@ -1100,12 +1327,22 @@ class PowerSyncService {
     };
   }
 
-  Future<void> _bootstrapFromLegacy(StorageService storage) async {
-    await _mirrorFamilyData(storage);
-    await _mirrorAuthUsers(storage);
-    await _mirrorChartData(storage);
-    await _mirrorPreferences(storage);
-    await _mirrorCloudSnapshots(storage);
+  Future<bool> _legacyImportComplete() async {
+    final rows = await database.getAll(
+      'SELECT value FROM local_preferences WHERE key = ?',
+      [_legacyImportKey],
+    );
+    return rows.isNotEmpty && rows.first['value'] == _legacyImportCompleteValue;
+  }
+
+  Future<void> _markLegacyImportComplete() async {
+    await database.writeTransaction((tx) async {
+      await _putLocalPreference(
+        tx,
+        _legacyImportKey,
+        _legacyImportCompleteValue,
+      );
+    });
   }
 
   Future<void> _handleLegacyStorageChanged(
@@ -1113,7 +1350,7 @@ class PowerSyncService {
     StorageService storage,
   ) {
     if (_applyingRemoteData) return Future<void>.value();
-    _mirrorQueue = _mirrorQueue.then((_) async {
+    _mirrorQueue = _mirrorQueue.catchError((_) {}).then((_) async {
       if (_mirroring || _disposed) return;
       _mirroring = true;
       try {
@@ -1122,19 +1359,30 @@ class PowerSyncService {
           case StorageChangeKind.xMarkHistory:
             await _mirrorChartData(storage);
           case StorageChangeKind.families:
-          case StorageChangeKind.familyMembers:
           case StorageChangeKind.familyInvites:
             await _mirrorFamilyData(storage);
+          case StorageChangeKind.familyMembers:
+            await _mirrorFamilyData(storage);
+            if (_isCurrentUserOwner(storage)) {
+              await _mirrorChartData(storage);
+            }
           case StorageChangeKind.authUsers:
             await _mirrorAuthUsers(storage);
           case StorageChangeKind.activeChildId:
+            await _mirrorPreferences(storage);
+          case StorageChangeKind.placeholderFamilies:
+            await _mirrorPreferences(storage);
           case StorageChangeKind.themeMode:
           case StorageChangeKind.pinHash:
-          case StorageChangeKind.placeholderFamilies:
+            break;
           case StorageChangeKind.currentUserId:
-            await _mirrorPreferences(storage);
+            if (storage.loadCurrentUserId() != null) {
+              await _mirrorFamilyData(storage);
+            }
+            if (_isCurrentUserOwner(storage)) {
+              await _mirrorChartData(storage);
+            }
           case StorageChangeKind.cloudSnapshots:
-            await _mirrorCloudSnapshots(storage);
           case StorageChangeKind.pendingChanges:
           case StorageChangeKind.authToken:
             break;
@@ -1170,84 +1418,7 @@ class PowerSyncService {
       final allowedChildIds = childIds;
 
       for (final profile in profiles) {
-        final createdAt = profile.lastResetAt.toUtc().toIso8601String();
-        await _upsertRow(
-          tx,
-          table: 'children',
-          idColumn: 'id',
-          id: profile.id,
-          values: {
-            'id': profile.id,
-            'family_id': familyId,
-            'name': profile.name,
-            'avatar_url': '',
-            'created_at': createdAt,
-            'avatar_emoji': profile.avatarEmoji,
-            'avatar_color': profile.avatarColorValue,
-            'reset_frequency': profile.resetFrequency.name,
-            'total_xs_placed': profile.totalXsPlaced,
-            'prizes_earned': profile.prizesEarned,
-            'prize_claimed_this_cycle': profile.prizeClaimedThisCycle ? 1 : 0,
-          },
-        );
-
-        final desiredPrizeIds = profile.prizes.map((p) => p.id).toSet();
-        for (final prize in profile.prizes) {
-          await _upsertRow(
-            tx,
-            table: 'prizes',
-            idColumn: 'id',
-            id: prize.id,
-            values: {
-              'id': prize.id,
-              'child_id': profile.id,
-              'name': prize.name,
-              'image_url': '',
-              'theme_color': _colorToThemeColor(prize.colorValue),
-              'category': prize.category.name,
-              'period': prize.period.name,
-              'is_active': prize.isActive ? 1 : 0,
-              'created_at': createdAt,
-              'emoji': prize.emoji,
-            },
-          );
-        }
-        final knownPrizes = _knownPrizeIdsByChild[profile.id] ?? const {};
-        final existingPrizeRows = await tx.getAll(
-          'SELECT id FROM prizes WHERE child_id = ?',
-          [profile.id],
-        );
-        for (final row in existingPrizeRows) {
-          final id = row['id'] as String;
-          if (knownPrizes.contains(id) && !desiredPrizeIds.contains(id)) {
-            await tx.execute('DELETE FROM prizes WHERE id = ?', [id]);
-          }
-        }
-        _knownPrizeIdsByChild[profile.id] = desiredPrizeIds;
-
-        final existingState = await tx.getAll(
-          'SELECT * FROM chart_state WHERE child_id = ?',
-          [profile.id],
-        );
-        final stateValues = <String, Object?>{
-          'id': existingState.isEmpty ? _uuid.v4() : existingState.first['id'],
-          'child_id': profile.id,
-          'x_count': profile.currentXCount.clamp(0, ChildProfile.maxXs),
-          'last_reset_at': profile.lastResetAt.toUtc().toIso8601String(),
-          'reset_mode': profile.resetFrequency.name,
-        };
-        if (existingState.isEmpty) {
-          await _insertRow(tx, 'chart_state', stateValues);
-        } else {
-          await _updateRowIfChanged(
-            tx,
-            table: 'chart_state',
-            idColumn: 'child_id',
-            id: profile.id,
-            values: stateValues,
-            existing: existingState.first,
-          );
-        }
+        await _upsertChildProfile(tx, profile, familyId: familyId);
 
         for (final mark in profile.xMarks) {
           if (mark.childId != profile.id) continue;
@@ -1305,6 +1476,91 @@ class PowerSyncService {
     });
   }
 
+  Future<void> _upsertChildProfile(
+    SqliteWriteContext tx,
+    ChildProfile profile, {
+    required String familyId,
+  }) async {
+    final createdAt = profile.lastResetAt.toUtc().toIso8601String();
+    await _upsertRow(
+      tx,
+      table: 'children',
+      idColumn: 'id',
+      id: profile.id,
+      values: {
+        'id': profile.id,
+        'family_id': familyId,
+        'name': profile.name,
+        'avatar_url': '',
+        'created_at': createdAt,
+        'avatar_emoji': profile.avatarEmoji,
+        'avatar_color': profile.avatarColorValue,
+        'reset_frequency': profile.resetFrequency.name,
+        'total_xs_placed': profile.totalXsPlaced,
+        'prizes_earned': profile.prizesEarned,
+        'prize_claimed_this_cycle': profile.prizeClaimedThisCycle ? 1 : 0,
+      },
+    );
+
+    final desiredPrizeIds = profile.prizes.map((prize) => prize.id).toSet();
+    for (final prize in profile.prizes) {
+      await _upsertRow(
+        tx,
+        table: 'prizes',
+        idColumn: 'id',
+        id: prize.id,
+        values: {
+          'id': prize.id,
+          'child_id': profile.id,
+          'name': prize.name,
+          'image_url': '',
+          'theme_color': _colorToThemeColor(prize.colorValue),
+          'category': prize.category.name,
+          'period': prize.period.name,
+          'is_active': prize.isActive ? 1 : 0,
+          'created_at': createdAt,
+          'emoji': prize.emoji,
+        },
+      );
+    }
+    final knownPrizes = _knownPrizeIdsByChild[profile.id] ?? const {};
+    final existingPrizeRows = await tx.getAll(
+      'SELECT id FROM prizes WHERE child_id = ?',
+      [profile.id],
+    );
+    for (final row in existingPrizeRows) {
+      final id = row['id'] as String;
+      if (knownPrizes.contains(id) && !desiredPrizeIds.contains(id)) {
+        await tx.execute('DELETE FROM prizes WHERE id = ?', [id]);
+      }
+    }
+    _knownPrizeIdsByChild[profile.id] = desiredPrizeIds;
+
+    final existingState = await tx.getAll(
+      'SELECT * FROM chart_state WHERE child_id = ?',
+      [profile.id],
+    );
+    final stateValues = <String, Object?>{
+      'id': existingState.isEmpty ? _uuid.v4() : existingState.first['id'],
+      'child_id': profile.id,
+      'x_count': profile.currentXCount.clamp(0, ChildProfile.maxXs),
+      'last_reset_at': profile.lastResetAt.toUtc().toIso8601String(),
+      'reset_mode': profile.resetFrequency.name,
+    };
+    if (existingState.isEmpty) {
+      await _insertRow(tx, 'chart_state', stateValues);
+    } else {
+      await _updateRowIfChanged(
+        tx,
+        table: 'chart_state',
+        idColumn: 'child_id',
+        id: profile.id,
+        values: stateValues,
+        existing: existingState.first,
+      );
+    }
+  }
+
   Future<void> _upsertMark(
     SqliteWriteContext tx,
     XMark mark, {
@@ -1350,52 +1606,68 @@ class PowerSyncService {
     }
   }
 
-  Future<void> _mirrorFamilyData(StorageService storage) async {
-    final families = storage.loadFamilies();
-    final members = storage.loadFamilyMembers();
-    final invites = storage.loadFamilyInvites();
+  Future<void> _mirrorFamilyData(
+    StorageService storage, {
+    bool preserveExisting = false,
+  }) async {
+    final familyId = _currentFamilyId(storage);
+    final userId = storage.loadCurrentUserId();
+    if (familyId == null || userId == null) return;
+    final isOwner = _isCurrentUserOwner(storage);
+    final families = _familiesToMirror(storage);
+    final members = _familyMembersToMirror(storage);
+    final invites = _familyInvitesToMirror(storage);
 
     await database.writeTransaction((tx) async {
       for (final family in families) {
-        await _upsertRow(
-          tx,
-          table: 'families',
-          idColumn: 'id',
-          id: family.id,
-          values: {
-            'id': family.id,
-            'name': family.name,
-            'owner_id': family.ownerId,
-            'created_at': family.createdAt.toUtc().toIso8601String(),
-          },
-        );
-      }
-      for (final knownId in _knownFamilyIds) {
-        if (!families.any((f) => f.id == knownId)) {
-          await tx.execute('DELETE FROM families WHERE id = ?', [knownId]);
-          final memberRows = await tx.getAll(
-            'SELECT id FROM family_members WHERE family_id = ?',
-            [knownId],
+        final values = <String, Object?>{
+          'id': family.id,
+          'name': family.name,
+          'owner_id': family.ownerId,
+          'created_at': family.createdAt.toUtc().toIso8601String(),
+        };
+        if (preserveExisting) {
+          final existing = await tx.getAll(
+            'SELECT id FROM families WHERE id = ?',
+            [family.id],
           );
-          for (final row in memberRows) {
-            await tx.execute('DELETE FROM family_members WHERE id = ?', [
-              row['id'],
-            ]);
-          }
+          if (existing.isEmpty) await _insertRow(tx, 'families', values);
+        } else {
+          await _upsertRow(
+            tx,
+            table: 'families',
+            idColumn: 'id',
+            id: family.id,
+            values: values,
+          );
         }
       }
-      _knownFamilyIds
-        ..clear()
-        ..addAll(families.map((f) => f.id));
+      if (isOwner) {
+        for (final knownId in _knownFamilyIds.where((id) => id == familyId)) {
+          if (!families.any((family) => family.id == knownId)) {
+            await tx.execute('DELETE FROM families WHERE id = ?', [knownId]);
+            final memberRows = await tx.getAll(
+              'SELECT id FROM family_members WHERE family_id = ?',
+              [knownId],
+            );
+            for (final row in memberRows) {
+              await tx.execute('DELETE FROM family_members WHERE id = ?', [
+                row['id'],
+              ]);
+            }
+          }
+        }
+        _knownFamilyIds.remove(familyId);
+        _knownFamilyIds.addAll(families.map((family) => family.id));
+      }
 
-      final desiredMembers = members
-          .map((m) => '${m.familyId}|${m.userId}')
-          .toSet();
+      final desiredMembers = members.map(_memberKey).toSet();
       for (final member in members) {
         final existing = await tx.getAll(
           'SELECT id FROM family_members WHERE family_id = ? AND user_id = ?',
           [member.familyId, member.userId],
         );
+        if (preserveExisting && existing.isNotEmpty) continue;
         final id = existing.isNotEmpty
             ? existing.first['id'] as String
             : _uuid.v4();
@@ -1423,8 +1695,12 @@ class PowerSyncService {
           );
         }
       }
-      for (final key in _knownMemberKeys) {
-        if (!desiredMembers.contains(key)) {
+      if (isOwner) {
+        final knownFamilyMembers = _knownMemberKeys
+            .where((key) => key.startsWith('$familyId|'))
+            .toList();
+        for (final key in knownFamilyMembers) {
+          if (desiredMembers.contains(key)) continue;
           final parts = key.split('|');
           if (parts.length == 2) {
             await tx.execute(
@@ -1433,65 +1709,86 @@ class PowerSyncService {
             );
           }
         }
+        _knownMemberKeys
+          ..removeAll(knownFamilyMembers)
+          ..addAll(desiredMembers);
+      } else {
+        _knownMemberKeys.addAll(desiredMembers);
       }
-      _knownMemberKeys
-        ..clear()
-        ..addAll(desiredMembers);
 
-      final desiredInviteCodes = <String>{};
-      for (final invite in invites) {
-        if (invite.isUsed) {
-          await tx.execute('DELETE FROM invites WHERE code = ?', [invite.code]);
-          continue;
-        }
-        desiredInviteCodes.add(invite.code);
-        final existing = await tx.getAll(
-          'SELECT id FROM invites WHERE code = ?',
-          [invite.code],
-        );
-        final id = existing.isNotEmpty
-            ? existing.first['id'] as String
-            : _uuid.v4();
-        final values = <String, Object?>{
-          'id': id,
-          'family_id': invite.familyId,
-          'code': invite.code,
-          'expires_at': invite.expiresAt.toUtc().toIso8601String(),
-          'created_by': invite.createdByUserId,
-          'created_at': invite.createdAt.toUtc().toIso8601String(),
-          'used_at': invite.usedAt?.toUtc().toIso8601String(),
-          'used_by': invite.usedByUserId,
-          'cancelled_at': invite.cancelledAt?.toUtc().toIso8601String(),
-          'invalidated_at': invite.invalidatedAt?.toUtc().toIso8601String(),
-        };
-        if (existing.isEmpty) {
-          await _insertRow(tx, 'invites', values);
-        } else {
-          final row = await tx.getAll('SELECT * FROM invites WHERE id = ?', [
-            id,
-          ]);
-          await _updateRowIfChanged(
-            tx,
-            table: 'invites',
-            idColumn: 'id',
-            id: id,
-            values: values,
-            existing: row.first,
+      if (isOwner) {
+        final desiredInviteCodes = <String>{};
+        for (final invite in invites) {
+          if (invite.isUsed) {
+            if (!preserveExisting) {
+              await tx.execute('DELETE FROM invites WHERE code = ?', [
+                invite.code,
+              ]);
+            }
+            continue;
+          }
+          desiredInviteCodes.add(invite.code);
+          final existing = await tx.getAll(
+            'SELECT id FROM invites WHERE code = ?',
+            [invite.code],
           );
+          if (preserveExisting && existing.isNotEmpty) continue;
+          final id = existing.isNotEmpty
+              ? existing.first['id'] as String
+              : _uuid.v4();
+          final values = <String, Object?>{
+            'id': id,
+            'family_id': invite.familyId,
+            'code': invite.code,
+            'expires_at': invite.expiresAt.toUtc().toIso8601String(),
+            'created_by': invite.createdByUserId,
+            'created_at': invite.createdAt.toUtc().toIso8601String(),
+            'used_at': invite.usedAt?.toUtc().toIso8601String(),
+            'used_by': invite.usedByUserId,
+            'cancelled_at': invite.cancelledAt?.toUtc().toIso8601String(),
+            'invalidated_at': invite.invalidatedAt?.toUtc().toIso8601String(),
+          };
+          if (existing.isEmpty) {
+            await _insertRow(tx, 'invites', values);
+          } else {
+            final row = await tx.getAll('SELECT * FROM invites WHERE id = ?', [
+              id,
+            ]);
+            await _updateRowIfChanged(
+              tx,
+              table: 'invites',
+              idColumn: 'id',
+              id: id,
+              values: values,
+              existing: row.first,
+            );
+          }
         }
-      }
-      for (final code in _knownInviteCodes) {
-        if (!desiredInviteCodes.contains(code)) {
-          await tx.execute('DELETE FROM invites WHERE code = ?', [code]);
+
+        final knownFamilyInvites = _knownInviteFamilyByCode.entries
+            .where((entry) => entry.value == familyId)
+            .map((entry) => entry.key)
+            .toList();
+        for (final code in knownFamilyInvites) {
+          if (!desiredInviteCodes.contains(code)) {
+            await tx.execute('DELETE FROM invites WHERE code = ?', [code]);
+          }
         }
+        _knownInviteFamilyByCode
+          ..removeWhere((_, knownFamilyId) => knownFamilyId == familyId)
+          ..addEntries(
+            invites
+                .where((invite) => !invite.isUsed)
+                .map((invite) => MapEntry(invite.code, invite.familyId)),
+          );
       }
-      _knownInviteCodes
-        ..clear()
-        ..addAll(desiredInviteCodes);
     });
   }
 
-  Future<void> _mirrorAuthUsers(StorageService storage) async {
+  Future<void> _mirrorAuthUsers(
+    StorageService storage, {
+    bool preserveExisting = false,
+  }) async {
     final users = storage.loadAuthUsers();
     final activeFamilyId = _resolveActiveFamilyId(storage);
     await database.writeTransaction((tx) async {
@@ -1508,6 +1805,7 @@ class PowerSyncService {
           'SELECT id FROM local_auth_users WHERE id = ?',
           [user.id],
         );
+        if (preserveExisting && existing.isNotEmpty) continue;
         if (existing.isEmpty) {
           await _insertRow(tx, 'local_auth_users', values);
         } else {
@@ -1548,10 +1846,7 @@ class PowerSyncService {
     final placeholders = storage.loadPlaceholderFamilyIds().toList()..sort();
     final values = <String, String?>{
       'active_child_id': storage.loadActiveChildId(),
-      'theme_mode': storage.loadThemeMode().name,
-      'pin_hash': storage.loadPinHash(),
       'placeholder_family_ids': jsonEncode(placeholders),
-      'current_user_id': storage.loadCurrentUserId(),
     };
     await database.writeTransaction((tx) async {
       for (final entry in values.entries) {
@@ -1560,59 +1855,41 @@ class PowerSyncService {
     });
   }
 
-  Future<void> _mirrorCloudSnapshots(StorageService storage) async {
-    if (_applyingRemoteData) return;
-    final snapshots = storage.loadCloudSnapshots();
-    await database.writeTransaction((tx) async {
-      for (final entry in snapshots.entries) {
-        final payload = jsonEncode(entry.value);
-        final existing = await tx.getAll(
-          'SELECT family_id FROM local_cloud_snapshots WHERE family_id = ?',
-          [entry.key],
-        );
-        if (existing.isEmpty) {
-          await tx.execute(
-            'INSERT INTO local_cloud_snapshots(id, family_id, payload) '
-            'VALUES (?, ?, ?)',
-            [entry.key, entry.key, payload],
-          );
-        } else {
-          await tx.execute(
-            'UPDATE local_cloud_snapshots SET payload = ? WHERE family_id = ?',
-            [payload, entry.key],
-          );
-        }
-      }
-      final existingRows = await tx.getAll(
-        'SELECT family_id FROM local_cloud_snapshots',
-      );
-      for (final row in existingRows) {
-        final id = row['family_id'] as String;
-        if (!snapshots.containsKey(id)) {
-          await tx.execute(
-            'DELETE FROM local_cloud_snapshots WHERE family_id = ?',
-            [id],
-          );
-        }
-      }
-    });
-  }
-
   // ---------------------------------------------------------------------------
   // Remote -> legacy refresh
   // ---------------------------------------------------------------------------
 
-  /// Loads PowerSync chart data for the active family into the legacy
-  /// [StorageService] cache so the existing synchronous UI controller can
+  /// Loads PowerSync chart data for the active family into the in-memory
+  /// [StorageService] cache so synchronous services can
   /// render it. Returns true when something changed.
-  Future<bool> applyPowerSyncDataToLegacy(
+  Future<bool> hydrateChartCacheFromPowerSync(
     StorageService storage, {
     String? familyId,
     bool force = false,
   }) async {
     final resolvedFamilyId = familyId ?? _resolveActiveFamilyId(storage);
     final data = await _readChartData(resolvedFamilyId);
-    if (data == null) return false;
+    if (data == null) {
+      if (!force && !storage.isPowerSyncSourceOfTruth) return false;
+      final unchanged =
+          storage.loadProfiles().isEmpty &&
+          storage.loadXMarkHistory().isEmpty &&
+          storage.loadActiveChildId() == null;
+      if (unchanged) return false;
+      _applyingRemoteData = true;
+      try {
+        await storage.applyCloudSnapshotToLocal({
+          'profiles': const [],
+          'activeChildId': null,
+          'xMarkHistory': const [],
+        });
+        _knownChildIdsByFamily[resolvedFamilyId] = {};
+        _knownMarkKeysByFamily[resolvedFamilyId] = {};
+      } finally {
+        _applyingRemoteData = false;
+      }
+      return true;
+    }
 
     final currentProfiles = storage.loadProfiles();
     final currentHistory = storage.loadXMarkHistory();
@@ -1656,9 +1933,9 @@ class PowerSyncService {
     return true;
   }
 
-  /// Loads PowerSync family, member, and invite rows into the legacy
+  /// Loads PowerSync family, member, and invite rows into the in-memory
   /// [StorageService] cache so synchronous family UI reflects remote changes.
-  Future<bool> applyFamilyDataToLegacy(StorageService storage) async {
+  Future<bool> hydrateFamilyCacheFromPowerSync(StorageService storage) async {
     final familyRows = await database.getAll(
       'SELECT * FROM families ORDER BY created_at ASC',
     );
@@ -1732,17 +2009,19 @@ class PowerSyncService {
       _knownMemberKeys
         ..clear()
         ..addAll(members.map((m) => '${m.familyId}|${m.userId}'));
-      _knownInviteCodes
+      _knownInviteFamilyByCode
         ..clear()
-        ..addAll(invites.map((invite) => invite.code));
+        ..addEntries(
+          invites.map((invite) => MapEntry(invite.code, invite.familyId)),
+        );
     } finally {
       _applyingRemoteData = false;
     }
     return true;
   }
 
-  /// Loads local-only account rows into the legacy [StorageService] cache.
-  Future<bool> applyAuthUsersToLegacy(StorageService storage) async {
+  /// Loads local-only account rows into the in-memory [StorageService] cache.
+  Future<bool> hydrateAuthUsersFromPowerSync(StorageService storage) async {
     final rows = await database.getAll(
       'SELECT * FROM local_auth_users ORDER BY created_at ASC',
     );

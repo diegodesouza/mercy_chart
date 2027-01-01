@@ -9,15 +9,16 @@ import '../../../core/state/auth_controller.dart';
 ///
 /// - green check: connected and all changes uploaded;
 /// - yellow clock: signed in but offline/syncing or changes queued;
-/// - gray circle: not signed in (offline mode).
+/// - red cloud: the sync service is unavailable;
+/// - gray circle: not signed in.
 ///
-/// Tapping shows the tooltip: "All changes synced", "N changes pending", or
-/// "Offline mode".
+/// Tapping shows the current sync status.
 class SyncStatusIndicator extends ConsumerWidget {
   const SyncStatusIndicator({super.key});
 
   static const Color syncedColor = Color(0xFF2E7D32);
   static const Color pendingColor = Color(0xFFF9A825);
+  static const Color unavailableColor = Color(0xFFB3261E);
   static const Color offlineColor = Color(0xFF9E9E9E);
 
   @override
@@ -29,6 +30,11 @@ class SyncStatusIndicator extends ConsumerWidget {
 
     final (IconData icon, Color color, double size) = switch (state.status) {
       SyncIndicatorStatus.synced => (Icons.check_circle, syncedColor, 22),
+      SyncIndicatorStatus.unavailable => (
+        Icons.cloud_off,
+        unavailableColor,
+        22,
+      ),
       SyncIndicatorStatus.pending => (Icons.access_time, pendingColor, 22),
       SyncIndicatorStatus.offline => (Icons.circle, offlineColor, 14),
     };
@@ -57,16 +63,16 @@ class SyncStatusIndicator extends ConsumerWidget {
 
   SyncIndicatorState _resolveState(WidgetRef ref, bool signedIn) {
     // The stream provider emits from the PowerSync service when present.
-    // Without a service override (legacy-only launches/tests) it stays empty
-    // and the auth state fallback below applies.
     final async = ref.watch(syncIndicatorStreamProvider);
-    final state =
-        async.value ??
-        (signedIn
-            ? const SyncIndicatorState.synced()
-            : const SyncIndicatorState.offline());
     if (!signedIn) {
       return const SyncIndicatorState.offline();
+    }
+    if (async.hasError) {
+      return const SyncIndicatorState.unavailable();
+    }
+    final state = async.value;
+    if (state == null) {
+      return const SyncIndicatorState.unavailable();
     }
     if (state.status == SyncIndicatorStatus.offline) {
       // Signed-in offline launches still queue writes; they are never gray.

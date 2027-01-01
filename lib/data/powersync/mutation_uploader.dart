@@ -60,9 +60,9 @@ class SupabaseMutationUploader implements MutationUploader {
 
   /// Uploads a batch of [CrudEntry] rows to Supabase.
   ///
-  /// RLS/permission rejections are logged and skipped so a single unauthorized
-  /// row cannot wedge the upload queue; network and other PostgREST errors are
-  /// logged and rethrown so PowerSync retries with backoff.
+  /// RLS/permission rejections are logged and rethrown so the CRUD transaction
+  /// remains queued instead of silently losing data. Network and other
+  /// PostgREST errors are also rethrown so PowerSync retries with backoff.
   Future<void> uploadEntries(Iterable<CrudEntry> entries) async {
     for (final op in entries) {
       if (!_allowedTables.contains(op.table)) {
@@ -80,7 +80,13 @@ class SupabaseMutationUploader implements MutationUploader {
       try {
         switch (op.op) {
           case UpdateType.put:
-            await _writer.insert(op.table, values);
+            await _writer.insert(
+              op.table,
+              values,
+              onConflict: op.table == 'family_members'
+                  ? 'family_id,user_id'
+                  : null,
+            );
           case UpdateType.patch:
             await _writer.update(op.table, values, op.id);
           case UpdateType.delete:
@@ -91,18 +97,12 @@ class SupabaseMutationUploader implements MutationUploader {
           name: 'MercyChart.PowerSync',
         );
       } on PostgrestException catch (e) {
-        if (isRlsOrPermissionError(e)) {
-          developer.log(
-            'SKIPPED RLS/permission error on ${op.op.name} ${op.table}(${op.id}): '
-            '[${e.code}] ${e.message}',
-            name: 'MercyChart.PowerSync',
-          );
-          continue;
-        }
         developer.log(
-          'Upload FAILED on ${op.op.name} ${op.table}(${op.id}): '
+          '${isRlsOrPermissionError(e) ? 'Upload BLOCKED by RLS' : 'Upload FAILED'} '
+          'on ${op.op.name} ${op.table}(${op.id}): '
           '[${e.code}] ${e.message} (details: ${e.details})',
           name: 'MercyChart.PowerSync',
+          error: e,
         );
         rethrow;
       } on Object catch (e) {

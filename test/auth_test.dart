@@ -53,6 +53,31 @@ void main() {
       );
     });
 
+    test('cloud mode does not silently create a local-only account', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final auth = AuthService(
+        storageService: storage,
+        clock: () => now,
+        requireRemoteAuth: true,
+      );
+
+      await expectLater(
+        auth.signUp('parent@example.com', 'password123'),
+        throwsA(
+          isA<AuthException>().having(
+            (error) => error.message,
+            'message',
+            contains('Cloud authentication is unavailable'),
+          ),
+        ),
+      );
+
+      expect(storage.loadAuthUsers(), isEmpty);
+      expect(storage.loadFamilies(), isEmpty);
+    });
+
     test(
       'signIn returns JWT valid for 30 days and rejects wrong password',
       () async {
@@ -160,7 +185,7 @@ void main() {
       },
     );
 
-    testWidgets('sign-up lands on Setup screen and persists session', (
+    testWidgets('sign-up lands on chart and stays there after refresh', (
       WidgetTester tester,
     ) async {
       tester.view.physicalSize = const Size(1280, 900);
@@ -183,9 +208,9 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Sign In / Create Account'));
-      await tester.pumpAndSettle();
       expect(find.text('Parent Account'), findsOneWidget);
+      expect(find.text('Use offline mode'), findsNothing);
+      expect(find.text('Place X'), findsNothing);
 
       await tester.enterText(
         find.byKey(const ValueKey('auth_email_field')),
@@ -202,11 +227,29 @@ void main() {
       await tester.tap(find.text('Create Account'));
       await tester.pumpAndSettle();
 
-      expect(find.text('New Mercy Chart'), findsOneWidget);
+      expect(find.text('Welcome to Mercy Chart'), findsOneWidget);
+      expect(find.text('New Mercy Chart'), findsNothing);
+      expect(find.byTooltip('Add child profile'), findsOneWidget);
       expect(storage.loadAuthUsers(), hasLength(1));
       expect(storage.loadFamilies(), hasLength(1));
       expect(storage.loadAuthToken(), isNotNull);
       expect(storage.loadCurrentUserId(), storage.loadAuthUsers().single.id);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            storageServiceProvider.overrideWithValue(storage),
+            clockProvider.overrideWithValue(() => now),
+          ],
+          child: const MercyChartApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Welcome to Mercy Chart'), findsOneWidget);
+      expect(find.text('New Mercy Chart'), findsNothing);
+      expect(find.byTooltip('Add child profile'), findsOneWidget);
     });
   });
 }

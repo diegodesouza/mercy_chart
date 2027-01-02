@@ -26,6 +26,8 @@ configured chart for the same child.
 - One active chart per child as seen by the app; concurrent offline creations
   preserve both and resolve deterministically (see “Concurrent chart
   creation”).
+- Child names are validated before saving, and a parent can remove a child
+  profile together with all of its charts and history.
 - Starting a new chart opens chart setup prefilled for that child, allows
   editing prizes and reset cadence, and saves a new active chart.
 - The previous chart, including its configuration and X marks, is preserved
@@ -40,8 +42,8 @@ configured chart for the same child.
 
 - No analytics dashboards or trend charts in this change.
 - No multiple active charts for one child.
-- No editing or deleting individual archived charts in this change. A child
-  deletion still removes all of that child’s charts.
+- No editing or deleting individual archived charts in this change. Removing
+  a child removes all of that child’s charts as a whole.
 - “Start Fresh” does not create a new chart record; it resets the current one.
 - No change to family membership, invites, PIN, or auth rules.
 
@@ -246,10 +248,49 @@ cache is normalized enough to represent multiple charts per child:
   exposes `chartId` and continues to provide the convenience getters used by
   screens. `XMark` gains `chartId` in addition to its existing `childId` view.
 
+## Child profile rules
+
+### Name validation
+
+Apply the same validation when adding a child, renaming a child, or creating a
+new chart for a child:
+
+- Required: trimmed name must be non-empty; whitespace-only input is rejected
+  with “Please enter a name.”
+- Trim leading and trailing whitespace before saving. Internal spaces are
+  kept.
+- Maximum 40 characters after trimming.
+- Reject line breaks and control characters.
+- Unique within the family, case-insensitive, compared after trimming:
+  “A child named … already exists.” When editing, exclude the child being
+  edited from the check. Different families may use the same name.
+- Validate in the setup form and again in the domain/controller layer so
+  offline and non-form callers cannot bypass it. Existing legacy names are not
+  truncated on load; the rules apply the next time the name is edited.
+
+### Removing a child
+
+Parents can remove a child profile from the child list in Settings and from
+the child’s edit screen via an explicit **Remove Child** action.
+
+- PIN-gated when a PIN is set, matching edit/reset.
+- Confirmation dialog states that this permanently removes the child, all
+  active and archived charts, their prizes, state, and X-mark history, and
+  that the removal syncs to every family device. Destructive button label:
+  “Remove Child”.
+- On confirmation, remove the child identity and cascade every chart and its
+  prizes, chart state, and X marks, including archived charts. Clear the
+  child from the local cache; if it was the selected child, select another
+  child or show the empty welcome screen.
+- The removal works offline and is queued for sync like other writes. Queued
+  writes from another device for a child/chart that no longer exists are
+  discarded during upload/reconciliation rather than retried forever, so the
+  sync queue does not wedge.
+
 ## Chart lifecycle behavior
 
-- **Add child**: creates child identity and first active chart with the setup
-  prizes/cadence, 0 Xs, `last_reset_at = now`.
+- **Add child**: validates the name, then creates child identity and first
+  active chart with the setup prizes/cadence, 0 Xs, `last_reset_at = now`.
 - **Edit chart** (existing setup flow): edits child name/avatar and the active
   chart’s prizes/cadence/state. Archived charts are not editable.
 - **Start Fresh / Reset**: resets the active chart state in place to 0 Xs,
@@ -282,7 +323,9 @@ and never change the new active chart.
   stay untouched.
 - **Claim prize**: increments the active chart’s `prizes_earned` and sets its
   `prize_claimed_this_cycle`; marks snapshot remains as today.
-- **Delete child**: cascades all charts and their prizes/state/marks.
+- **Remove child**: hard-deletes the child and cascades all charts (active and
+  archived) and their prizes/state/marks as described under “Removing a
+  child”. There is no undo.
 
 ## Screens
 
@@ -300,7 +343,10 @@ and never change the new active chart.
   read-only. This gives immediate visibility into the archived old chart and
   provides the period boundaries analytics will later use.
 - **Settings**: child list stays one row per child and edits child/active chart
-  as today. Reset All Charts affects active charts only.
+  as today. Add a **Remove Child** action per child (same PIN gate and
+  confirmation as above). Reset All Charts affects active charts only.
+- **Setup screen**: show inline field validation for the child name; expose
+  Remove Child on the edit screen as well.
 
 ## Testing and verification
 
@@ -311,16 +357,27 @@ Follow test-first development for behavior and regression coverage.
   auto-reset and Reset All only touch active charts; legacy profile migration
   creates one active chart; concurrent non-archived charts resolve to the
   newest deterministically and preserve the superseded chart; activity
-  confirmation checks marks/current count/claim/prizes earned.
+  confirmation checks marks/current count/claim/prizes earned; child-name
+  validation rejects blank/whitespace, over-length, control characters, and
+  case-insensitive duplicates (excluding self on edit), and trims names on
+  save; removing a child deletes active and archived charts and their rows
+  and clears selection.
 - PowerSync tests: local schema/read/write mapping for charts, chart-dependent
   uploader family resolution, mirror/hydration preserving archived charts and
   active profile selection, guest rebase with charts, and race guards still
   holding when a New Chart write interleaves with hydration.
-- Widget tests: New Chart PIN gate and setup prefill/locking; History shows
-  archived chart; existing screens still work.
+- Widget tests: New Chart PIN gate and setup prefill/locking; child-name
+  validation messages in setup; Remove Child confirmation/PIN and resulting
+  empty/next-child state; History shows archived chart; existing screens still
+  work.
+- Sync tests: deleting a child removes all chart data locally and remotely;
+  stale queued writes for a deleted child/chart are discarded without blocking
+  later uploads.
 - Verify with targeted tests, full `flutter test`, `flutter analyze`, and web
-  build/browser smoke flow (add child, place X, New Chart with changed prize,
-  confirm old chart archived and new chart active, reload persists).
+  build/browser smoke flow (add child, invalid/duplicate name rejection, place
+  X, New Chart with changed prize, confirm old chart archived and new chart
+  active, reload persists, remove child and confirm it disappears with its
+  history).
 
 ## Left to the builder
 
